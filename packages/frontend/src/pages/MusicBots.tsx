@@ -560,9 +560,10 @@ function BotsTab() {
     updateBot.mutate({ id: editBot.id, data: {
       name: form.name,
       nickname: form.nickname,
-      serverPassword: form.serverPassword,
+      // The bot list never carries the stored passwords, so an empty field means "keep the current one".
+      serverPassword: form.serverPassword || undefined,
       defaultChannel: form.defaultChannel,
-      channelPassword: form.channelPassword,
+      channelPassword: form.channelPassword || undefined,
       voicePort: form.voicePort,
       volume: form.volume,
       autoStart: form.autoStart,
@@ -596,9 +597,9 @@ function BotsTab() {
                   name: bot.name,
                   serverConfigId: String(bot.serverConfigId),
                   nickname: bot.nickname,
-                  serverPassword: bot.serverPassword || '',
+                  serverPassword: '',
                   defaultChannel: bot.defaultChannel || '',
-                  channelPassword: bot.channelPassword || '',
+                  channelPassword: '',
                   voicePort: bot.voicePort ?? 9987,
                   volume: bot.volume,
                   autoStart: bot.autoStart,
@@ -644,7 +645,7 @@ function BotsTab() {
             </div>
             <div>
               <Label className="text-xs">{t('musicBots.botForm.serverPassword')}</Label>
-              <Input type="password" value={form.serverPassword} onChange={(e) => setForm({ ...form, serverPassword: e.target.value })} placeholder={t('musicBots.botForm.emptyIfNone')} />
+              <Input type="password" value={form.serverPassword} onChange={(e) => setForm({ ...form, serverPassword: e.target.value })} placeholder={t(editBot ? 'musicBots.botForm.keepIfEmpty' : 'musicBots.botForm.emptyIfNone')} />
             </div>
             <div>
               <Label className="text-xs">{t('musicBots.botForm.defaultChannel')}</Label>
@@ -652,7 +653,7 @@ function BotsTab() {
             </div>
             <div>
               <Label className="text-xs">{t('musicBots.botForm.channelPassword')}</Label>
-              <Input type="password" value={form.channelPassword} onChange={(e) => setForm({ ...form, channelPassword: e.target.value })} placeholder={t('musicBots.botForm.emptyIfNone')} />
+              <Input type="password" value={form.channelPassword} onChange={(e) => setForm({ ...form, channelPassword: e.target.value })} placeholder={t(editBot ? 'musicBots.botForm.keepIfEmpty' : 'musicBots.botForm.emptyIfNone')} />
             </div>
             <div>
               <Label className="text-xs">{t('musicBots.botForm.volume', { n: form.volume })}</Label>
