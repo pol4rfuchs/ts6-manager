@@ -43,10 +43,24 @@ clientRoutes.get('/database/:cldbid', requireRole('admin'), async (req: Request,
   } catch (err) { next(err); }
 });
 
+// clientinfo carries connection_client_ip: same M2 rule as clientlist, a viewer
+// gets the record without any address field.
+const IP_FIELD = /(^|_)(last)?ip(v[46])?$/i;
+
+export function withoutIpFields<T>(data: T): T {
+  if (Array.isArray(data)) return data.map((row) => withoutIpFields(row)) as T;
+  if (data && typeof data === 'object') {
+    return Object.fromEntries(
+      Object.entries(data as Record<string, unknown>).filter(([key]) => !IP_FIELD.test(key)),
+    ) as T;
+  }
+  return data;
+}
+
 clientRoutes.get('/:clid', async (req: Request, res: Response, next) => {
   try {
     const result = await getClient(req).execute(getSid(req), 'clientinfo', { clid: String(req.params.clid) });
-    res.json(result);
+    res.json(req.user?.role === 'admin' ? result : withoutIpFields(result));
   } catch (err) { next(err); }
 });
 
@@ -95,7 +109,7 @@ clientRoutes.post('/:clid/message', requireRole('admin'), async (req: Request, r
   } catch (err) { next(err); }
 });
 
-clientRoutes.get('/:cldbid/permissions', async (req: Request, res: Response, next) => {
+clientRoutes.get('/:cldbid/permissions', requireRole('admin'), async (req: Request, res: Response, next) => {
   try {
     const result = await getClient(req).execute(getSid(req), 'clientpermlist', {
       cldbid: String(req.params.cldbid), '-permsid': '',
@@ -141,7 +155,7 @@ clientRoutes.delete('/:cldbid/permissions', requireRole('admin'), async (req: Re
   } catch (err) { next(err); }
 });
 
-clientRoutes.get('/:clid/groups', async (req: Request, res: Response, next) => {
+clientRoutes.get('/:clid/groups', requireRole('admin'), async (req: Request, res: Response, next) => {
   try {
     const clientInfo = await getClient(req).execute(getSid(req), 'clientinfo', { clid: String(req.params.clid) });
     const cldbid = clientInfo?.[0]?.client_database_id ?? clientInfo?.client_database_id;

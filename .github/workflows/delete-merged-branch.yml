@@ -1,0 +1,59 @@
+name: Delete merged branch
+
+# After a pull request is merged, delete its head branch, but only when
+# - the branch lives in this repository (not in a fork),
+# - it is not a long-lived branch (main, dev),
+# - every check run on the merged head commit finished successfully
+#   (success, neutral or skipped). Otherwise the branch stays and the run
+#   says why.
+# Used instead of the repository setting "Automatically delete head branches",
+# because that setting can delete dev after a dev -> main pull request.
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: write
+  checks: read
+
+jobs:
+  delete:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref != 'main' &&
+      github.event.pull_request.head.ref != 'dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Delete the head branch if all checks passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Check runs of other workflows on the head commit; this run itself
+          # is on the merge commit, not on the head commit.
+          bad=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+            --jq '[.check_runs[] | select(.status != "completed" or (.conclusion | IN("success","neutral","skipped") | not)) | .name] | join(", ")')
+          if [ -n "$bad" ]; then
+            echo "Branch $BRANCH kept: checks not successful: $bad"
+            exit 0
+          fi
+          # The branch may already be gone (deleted by hand).
+          if ! gh api "repos/$REPO/git/ref/heads/$BRANCH" --silent 2>/dev/null; then
+            echo "Branch $BRANCH no longer exists"
+            exit 0
+          fi
+          # Only delete it if it still points at the merged commit, so newer
+          # pushes to the branch are never lost.
+          current=$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq '.object.sha')
+          if [ "$current" != "$SHA" ]; then
+            echo "Branch $BRANCH kept: it has commits after the merged one ($current)"
+            exit 0
+          fi
+          gh api -X DELETE "repos/$REPO/git/refs/heads/$BRANCH"
+          echo "Branch $BRANCH deleted"
