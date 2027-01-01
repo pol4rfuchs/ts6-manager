@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { pickDownloadedFile, parseUrlInfo } from './youtube.js';
+import { pickDownloadedFile, parseUrlInfo, isVideoPlatformUrl } from './youtube.js';
 
 const ID = 'dQw4w9WgXcQ';
 
@@ -86,5 +86,33 @@ describe('parseUrlInfo', () => {
 
   it('throws a clear error on unparseable output', () => {
     expect(() => parseUrlInfo('not json')).toThrow(/Failed to parse/);
+  });
+});
+
+
+describe('isVideoPlatformUrl', () => {
+  it.each([
+    'https://youtube.com/watch?v=test',
+    'https://www.youtube.com/watch?v=test',
+    'https://m.youtube.com/watch?v=test',
+    'https://youtu.be/test',
+    'https://www.twitch.tv/test',
+    'https://TWITCH.TV/test',
+    'https://www.youtube.com./watch?v=test',
+  ])('recognizes platform URL %s', (url) => {
+    expect(isVideoPlatformUrl(url)).toBe(true);
+  });
+
+  it.each([
+    'https://media.example/video.mp4',
+    'https://media.example/youtube.com/test',
+    'https://youtube.com.example/video',
+    'https://notyoutube.com/video',
+    'https://youtube.com@media.example/video',
+    'https://media.example/?site=twitch.tv/',
+    'ftp://youtube.com/video',
+    'not a URL',
+  ])('rejects platform classification for %s', (url) => {
+    expect(isVideoPlatformUrl(url)).toBe(false);
   });
 });

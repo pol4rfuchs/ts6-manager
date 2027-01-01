@@ -8,7 +8,7 @@ import { StreamSignaling, type ActiveStream, type SignalingMessage } from './str
 import { SidecarClient } from './streaming/sidecar-client.js';
 import { SidecarProcess, type SidecarConfig } from './streaming/sidecar-process.js';
 import { STREAM_PRESETS, DEFAULT_PRESET, type VideoViewerInfo, type VideoStreamStatus } from './streaming/types.js';
-import { getCookieArgs, runYtDlp, assertSafeUrl } from './audio/youtube.js';
+import { getCookieArgs, runYtDlp, assertSafeUrl, isVideoPlatformUrl } from './audio/youtube.js';
 import { validateUrl } from '../utils/url-validator.js';
 import { resolvePlaybackInput, type PlaybackInput } from './stream-source.js';
 import { PcmBuffer, resolveWaterMarks } from './pcm-buffer.js';
@@ -21,14 +21,14 @@ const START_WAIT_MS = 3000;
 async function resolveVideoUrl(url: string, maxHeight: number = 720): Promise<string> {
   assertSafeUrl(url);
 
-  // Only resolve YouTube and other yt-dlp-supported sites
-  if (!url.includes('youtube.com/') && !url.includes('youtu.be/') && !url.includes('twitch.tv/')) {
-    // Anything else goes straight to the sidecar's ffmpeg, so apply the same
-    // SSRF guard the radio path uses before handing a URL to a fetcher.
-    const check = await validateUrl(url, { allowedProtocols: ['http:', 'https:'] });
-    if (!check.valid) {
-      throw new Error(`Video source blocked: ${check.error}`);
-    }
+  // Validate every input before selecting a video resolver.
+  const check = await validateUrl(url, { allowedProtocols: ['http:', 'https:'] });
+  if (!check.valid) {
+    throw new Error(`Video source blocked: ${check.error}`);
+  }
+
+  // Only known platform hostnames are resolved through yt-dlp.
+  if (!isVideoPlatformUrl(url)) {
     return url;
   }
 
