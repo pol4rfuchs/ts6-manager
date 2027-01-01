@@ -10,16 +10,37 @@ const LANGS = ['en', 'fr', 'de', 'es', 'it'];
 const localesDir = path.join(__dirname, '..', 'src', 'i18n', 'locales');
 const fragDir = path.join(__dirname, 'i18n-fragments');
 
+// Reject unsafe property names throughout parsed JSON, including arrays.
+function assertSafeKeys(value) {
+  if (!value || typeof value !== 'object') return;
+  for (const [key, child] of Object.entries(value)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new Error('Unsafe translation key: ' + key);
+    }
+    assertSafeKeys(child);
+  }
+}
+
+function readSafeJson(file) {
+  const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assertSafeKeys(value);
+  return value;
+}
+
 const locales = Object.fromEntries(
-  LANGS.map((l) => [l, JSON.parse(fs.readFileSync(path.join(localesDir, `${l}.json`), 'utf8'))]),
+  LANGS.map((l) => [l, readSafeJson(path.join(localesDir, `${l}.json`))]),
 );
 
 // Deep-merge so a fragment adds/updates keys without dropping existing ones
 // in the same namespace (e.g. the settings namespace migrated across waves).
 function deepMerge(target, src) {
   for (const [k, v] of Object.entries(src)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+      throw new Error('Unsafe translation key: ' + k);
+    }
     if (v && typeof v === 'object' && !Array.isArray(v)) {
-      target[k] = deepMerge(target[k] && typeof target[k] === 'object' ? target[k] : {}, v);
+      const current = Object.hasOwn(target, k) ? target[k] : undefined;
+      target[k] = deepMerge(current && typeof current === 'object' ? current : {}, v);
     } else {
       target[k] = v;
     }
@@ -29,10 +50,15 @@ function deepMerge(target, src) {
 
 const fragments = fs.readdirSync(fragDir).filter((f) => f.endsWith('.json'));
 for (const file of fragments) {
-  const frag = JSON.parse(fs.readFileSync(path.join(fragDir, file), 'utf8'));
+  const frag = readSafeJson(path.join(fragDir, file));
   const ns = frag.namespace;
+  if (typeof ns !== 'string' || ns.length === 0 ||
+      ns === '__proto__' || ns === 'constructor' || ns === 'prototype') {
+    throw new Error('Unsafe translation namespace: ' + String(ns));
+  }
   for (const lang of LANGS) {
-    locales[lang][ns] = deepMerge(locales[lang][ns] && typeof locales[lang][ns] === 'object' ? locales[lang][ns] : {}, frag.keys[lang]);
+    const current = Object.hasOwn(locales[lang], ns) ? locales[lang][ns] : undefined;
+    locales[lang][ns] = deepMerge(current && typeof current === 'object' ? current : {}, frag.keys[lang]);
   }
   console.log(`merged: ${ns} (${Object.keys(frag.keys.en).length} top-level keys)`);
 }
