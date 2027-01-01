@@ -1,6 +1,7 @@
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import LanguageDetector from 'i18next-browser-languagedetector';
+import { normalizeLanguage, persistLanguage } from './language-storage.mjs';
 
 import en from './locales/en.json';
 import fr from './locales/fr.json';
@@ -17,6 +18,9 @@ export const LANGUAGES = [
 ] as const;
 
 export const SUPPORTED_LANGUAGES = LANGUAGES.map((l) => l.code);
+
+// Use a single validated persistence path for every language change.
+i18n.on('languageChanged', (code) => persistLanguage(code));
 
 i18n
   .use(LanguageDetector)
@@ -36,14 +40,14 @@ i18n
     detection: {
       order: ['localStorage', 'navigator'],
       lookupLocalStorage: 'ts6_lang',
-      caches: ['localStorage'],
+      caches: [], // Persistence is handled by the validated listener.
     },
   });
 
 /** Change language and persist it to localStorage (account sync done by callers). */
 export function setLanguage(code: string): void {
-  i18n.changeLanguage(code);
-  try { localStorage.setItem('ts6_lang', code); } catch { /* ignore */ }
+  const language = normalizeLanguage(code);
+  if (language) i18n.changeLanguage(language);
 }
 
 export default i18n;
