@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import express from 'express';
 import bcrypt from 'bcryptjs';
-import cookieParser from 'cookie-parser';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
@@ -78,7 +77,6 @@ beforeAll(async () => {
   const app = express();
 
   app.use(express.json());
-  app.use(cookieParser());
   app.locals.prisma = prisma;
   app.use('/api/auth', authRoutes);
   app.use(errorHandler);
@@ -131,13 +129,15 @@ async function request(
   endpoint: string,
   cookieValue: string,
   method = 'POST',
-  origin: string | null = config.frontendUrl
+  origin: string | null = config.frontendUrl,
+  accessToken?: string
 ) {
   const response = await fetch(baseUrl + endpoint, {
     method,
     headers: {
       Cookie: TRUSTED_COOKIE_NAME + '=' + cookieValue,
       ...(origin === null ? {} : { Origin: origin }),
+      ...(accessToken ? { Authorization: 'Bearer ' + accessToken } : {}),
       'Content-Type': 'application/json',
     },
     ...(method === 'POST' ? { body: '{}' } : {}),
@@ -146,7 +146,7 @@ async function request(
   return {
     status: response.status,
     cookie: response.headers.get('set-cookie'),
-    body: await response.json(),
+    body: response.status === 204 ? null : await response.json(),
   };
 }
 
@@ -437,5 +437,80 @@ describe('Trusted Device V2 login issuance', () => {
       expect(cookie).toBeNull();
       expect(devices).toHaveLength(0);
     }
+  });
+});
+
+describe('Trusted Device cookie authentication scope', () => {
+  it('does not authorize protected routes using only a trusted cookie', async () => {
+    const { user, token, device } = await fixture('cookie-scope-user');
+
+    for (const [endpoint, method] of [
+      ['/me', 'GET'],
+      ['/trusted', 'GET'],
+      ['/trusted', 'DELETE'],
+      ['/trusted/' + device.id, 'DELETE'],
+    ]) {
+      const response = await request(endpoint, token.cookieValue, method);
+      expect(response.status).toBe(401);
+      expect(response.cookie).toBeNull();
+    }
+
+    expect(await prisma.trustedDevice.findUnique({
+      where: { id: device.id },
+    })).not.toBeNull();
+
+    expect(await prisma.refreshToken.count({
+      where: { userId: user.id },
+    })).toBe(0);
+  });
+});
+
+describe('Trusted Device management compatibility', () => {
+  it('lists and revokes the current device using Bearer authorization', async () => {
+    const { token, device } = await fixture('management-scope-user');
+
+    const login = await request('/trusted/session', token.cookieValue);
+
+    expect(login.status).toBe(200);
+    expect(login.body.accessToken).toBeTruthy();
+
+    const rotated = replacementValue(login.cookie);
+    const accessToken = login.body.accessToken;
+
+    const list = await request(
+      '/trusted',
+      rotated,
+      'GET',
+      config.frontendUrl,
+      accessToken
+    );
+
+    expect(list.status).toBe(200);
+
+    expect(list.body.devices).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        id: device.id,
+        current: true,
+      }),
+    ]));
+
+    const revoked = await request(
+      '/trusted/' + device.id,
+      rotated,
+      'DELETE',
+      config.frontendUrl,
+      accessToken
+    );
+
+    expect(revoked.status).toBe(204);
+    expect(revoked.cookie).toContain(TRUSTED_COOKIE_NAME + '=');
+
+    expect(await prisma.trustedDevice.findUnique({
+      where: { id: device.id },
+    })).toBeNull();
+
+    const peek = await request('/trusted/peek', rotated, 'GET');
+
+    expect(peek.body.trusted).toBe(false);
   });
 });

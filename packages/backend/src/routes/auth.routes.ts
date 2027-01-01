@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import cookieParser from 'cookie-parser';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
@@ -15,6 +16,9 @@ import { TRUSTED_COOKIE_NAME, TRUSTED_SELECTOR_PREFIX, splitTrustedToken, isTrus
 import { issueSession, gateAfterPassword } from '../auth/session.js';
 
 export const authRoutes: Router = Router();
+
+// Parse cookies only on routes that explicitly consume trusted credentials.
+const parseTrustedCookie = cookieParser();
 
 /** A user can attempt local password login only if enabled and has a local password. */
 export function canLocalLogin(user: { enabled: boolean; passwordHash: string | null } | null): boolean {
@@ -185,7 +189,7 @@ authRoutes.post('/login/change-password', async (req: Request, res: Response, ne
 
 // Recognize a trusted device WITHOUT issuing a session. Returns the display
 // identity so the login screen can offer "Continue as X".
-authRoutes.get('/trusted/peek', async (req: Request, res: Response, next) => {
+authRoutes.get('/trusted/peek', parseTrustedCookie, async (req: Request, res: Response, next) => {
   try {
     res.set('Cache-Control', 'no-store');
 
@@ -207,7 +211,7 @@ authRoutes.get('/trusted/peek', async (req: Request, res: Response, next) => {
 });
 
 // Exchange a valid trusted-device cookie for a full session (bypasses password + MFA).
-authRoutes.post('/trusted/session', async (req: Request, res: Response, next) => {
+authRoutes.post('/trusted/session', parseTrustedCookie, async (req: Request, res: Response, next) => {
   const journal = req.app.locals.connectionJournal;
   try {
     res.set('Cache-Control', 'no-store');
@@ -344,7 +348,7 @@ authRoutes.get('/me', authMiddleware, async (req: Request, res: Response, next) 
 });
 
 // List the current user's trusted devices. `current` flags the calling device.
-authRoutes.get('/trusted', authMiddleware, async (req: Request, res: Response, next) => {
+authRoutes.get('/trusted', authMiddleware, parseTrustedCookie, async (req: Request, res: Response, next) => {
   try {
     const prisma = req.app.locals.prisma;
     const split = currentSelector(req);
@@ -379,7 +383,7 @@ authRoutes.delete('/trusted', authMiddleware, async (req: Request, res: Response
 });
 
 // Revoke a single trusted device by id (must belong to the current user).
-authRoutes.delete('/trusted/:id', authMiddleware, async (req: Request, res: Response, next) => {
+authRoutes.delete('/trusted/:id', authMiddleware, parseTrustedCookie, async (req: Request, res: Response, next) => {
   try {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) throw new AppError(400, 'Invalid id');
