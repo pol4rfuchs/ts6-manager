@@ -38,6 +38,25 @@ export function getCookieArgs(): string[] {
   return args;
 }
 
+export function isVideoPlatformUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    return host === 'youtube.com' ||
+      host.endsWith('.youtube.com') ||
+      host === 'youtu.be' ||
+      host.endsWith('.youtu.be') ||
+      host === 'twitch.tv' ||
+      host.endsWith('.twitch.tv');
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Reject a URL that yt-dlp/ffmpeg would parse as an option rather than a
  * positional. `--config-location=<path>` is the dangerous case: it pulls in a
