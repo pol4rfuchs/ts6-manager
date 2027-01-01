@@ -1,5 +1,4 @@
 import type { Response } from 'express';
-import { config } from '../config.js';
 import {
   mintTrustedToken,
   splitTrustedToken,
@@ -8,12 +7,6 @@ import {
   TRUSTED_COOKIE_NAME,
 } from './trusted-device.js';
 
-const COOKIE_OPTS = {
-  httpOnly: true,
-  secure: config.nodeEnv === 'production',
-  sameSite: 'lax' as const,
-  path: '/api/auth',
-};
 
 /** Create a TrustedDevice row for the user and set the cookie on the response. */
 export async function createTrustedDevice(
@@ -28,12 +21,25 @@ export async function createTrustedDevice(
   await prisma.trustedDevice.create({
     data: { userId, selector, verifierHash, expiresAt, userAgent: userAgent ?? null, ipAddress: ipAddress ?? null },
   });
-  res.cookie(TRUSTED_COOKIE_NAME, cookieValue, { ...COOKIE_OPTS, maxAge: TRUSTED_DEVICE_TTL_MS });
+  // A trusted-device token can bypass password and MFA.
+  // Never downgrade its cookie security based on NODE_ENV.
+  res.cookie(TRUSTED_COOKIE_NAME, cookieValue, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'lax',
+    path: '/api/auth',
+    maxAge: TRUSTED_DEVICE_TTL_MS,
+  });
 }
 
 /** Clear the trusted cookie on the response. */
 export function clearTrustedCookie(res: Response): void {
-  res.clearCookie(TRUSTED_COOKIE_NAME, COOKIE_OPTS);
+  res.clearCookie(TRUSTED_COOKIE_NAME, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'lax',
+    path: '/api/auth',
+  });
 }
 
 /**
