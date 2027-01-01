@@ -85,6 +85,7 @@ Get started quickly with pre-built flow templates. Covers common use cases like 
 - Two-factor authentication (TOTP) compatible with any authenticator app, with one-time recovery codes
 - Admins can require MFA per user and force a password change at next logon
 - "Trusted computer" option: a revocable 30-day cookie that skips both password and MFA on that device; trusted devices are listed and revocable from your account
+  - Trusted-device cookies always use Secure and HttpOnly. Use HTTPS for network access; HTTP localhost remains supported by compatible browsers. Never expose the backend directly over unencrypted HTTP.
 - Configurable password policy (minimum length + complexity)
 - Per-user UI language (English, French, German, Spanish, Italian)
 - Optional SSO via SAML 2.0 (SP-initiated), shown as a "Sign in via SSO" button next to local login
