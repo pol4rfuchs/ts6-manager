@@ -43,12 +43,13 @@ export function clearTrustedCookie(res: Response): void {
 }
 
 /**
- * Resolve a trusted-device cookie to its user.
- * Returns the user row on success, or null (and deletes any stale row) on failure.
- * Does NOT apply account-state gating — callers do that.
+ * Read-only validation. Never delete or rotate a device on a failed lookup.
+ * Account-state gating remains the caller's responsibility.
  */
-export async function resolveTrustedCookie(prisma: any, cookieValue: string | undefined): Promise<any | null> {
-  if (!cookieValue) return null;
+export async function resolveTrustedCookie(
+  prisma: any,
+  cookieValue: unknown
+): Promise<any | null> {
   const split = splitTrustedToken(cookieValue);
   if (!split) return null;
 
@@ -56,13 +57,85 @@ export async function resolveTrustedCookie(prisma: any, cookieValue: string | un
     where: { selector: split.selector },
     include: { user: true },
   });
-  if (!device) return null;
 
-  if (device.expiresAt < new Date() || !verifierMatches(split.verifier, device.verifierHash)) {
-    await prisma.trustedDevice.delete({ where: { id: device.id } }).catch(() => {});
+  if (!device || device.expiresAt.getTime() <= Date.now()) return null;
+
+  if (!verifierMatches(split.verifier, device.verifierHash)) {
     return null;
   }
 
-  await prisma.trustedDevice.update({ where: { id: device.id }, data: { lastUsedAt: new Date() } });
   return device.user;
+}
+
+export type RotatedTrustedCookie = {
+  cookieValue: string;
+  expiresAt: Date;
+};
+
+/**
+ * Atomically consume the old verifier and replace it.
+ * Call inside the same transaction that creates the login session.
+ */
+export async function rotateTrustedCookie(
+  prisma: any,
+  cookieValue: unknown,
+  userId: number
+): Promise<RotatedTrustedCookie | null> {
+  const split = splitTrustedToken(cookieValue);
+  if (!split) return null;
+
+  const device = await prisma.trustedDevice.findUnique({
+    where: { selector: split.selector },
+  });
+
+  if (!device || device.userId !== userId) return null;
+
+  const now = new Date();
+  if (device.expiresAt <= now) return null;
+
+  if (!verifierMatches(split.verifier, device.verifierHash)) {
+    return null;
+  }
+
+  const { verifier, verifierHash } = mintTrustedToken();
+
+  // Compare-and-swap: a concurrent request cannot consume the old
+  // credential after another request has already rotated it.
+  const updated = await prisma.trustedDevice.updateMany({
+    where: {
+      id: device.id,
+      userId,
+      selector: split.selector,
+      verifierHash: device.verifierHash,
+      expiresAt: { gt: now },
+    },
+    data: {
+      verifierHash,
+      lastUsedAt: now,
+    },
+  });
+
+  if (updated.count !== 1) return null;
+
+  return {
+    cookieValue: [split.selector, verifier].join('.'),
+    expiresAt: device.expiresAt,
+  };
+}
+
+/** Send the replacement cookie only after the transaction commits. */
+export function writeRotatedTrustedCookie(
+  res: Response,
+  rotated: RotatedTrustedCookie
+): void {
+  const remaining = rotated.expiresAt.getTime() - Date.now();
+  if (remaining <= 0) return;
+
+  res.cookie(TRUSTED_COOKIE_NAME, rotated.cookieValue, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'lax',
+    path: '/api/auth',
+    maxAge: Math.min(remaining, TRUSTED_DEVICE_TTL_MS),
+  });
 }

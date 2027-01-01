@@ -10,8 +10,8 @@ import { encrypt, decrypt } from '../utils/crypto.js';
 import { generateMfaSecret, buildOtpAuthUrl, verifyTotp, generateRecoveryCodes, consumeRecoveryCode } from '../utils/mfa.js';
 import { isIpWebBanned } from '../utils/web-ban.js';
 import QRCode from 'qrcode';
-import { createTrustedDevice, clearTrustedCookie, resolveTrustedCookie } from '../utils/trusted-device-service.js';
-import { TRUSTED_COOKIE_NAME } from '../utils/trusted-device.js';
+import { createTrustedDevice, clearTrustedCookie, resolveTrustedCookie, rotateTrustedCookie, writeRotatedTrustedCookie } from '../utils/trusted-device-service.js';
+import { TRUSTED_COOKIE_NAME, TRUSTED_SELECTOR_PREFIX, splitTrustedToken, isTrustedDeviceOrigin } from '../utils/trusted-device.js';
 import { issueSession, gateAfterPassword } from '../auth/session.js';
 
 export const authRoutes: Router = Router();
@@ -48,13 +48,14 @@ function verifyChangeToken(token: string): number {
 
 // The caller's own trusted-device selector (first segment of the cookie), or null.
 function currentSelector(req: Request): string | null {
-  return (req.cookies?.[TRUSTED_COOKIE_NAME] || '').split('.')[0] || null;
+  return splitTrustedToken(req.cookies?.[TRUSTED_COOKIE_NAME])?.selector ?? null;
 }
 
 // If the client asked to trust this device, mint a trusted-device cookie.
 // Safe no-op when trustDevice is falsy.
 async function maybeTrustDevice(prisma: any, req: Request, res: Response, userId: number, trustDevice: unknown) {
-  if (trustDevice === true) {
+  if (trustDevice === true &&
+      isTrustedDeviceOrigin(config.frontendUrl, req.get('origin'))) {
     await createTrustedDevice(prisma, res, userId, req.headers['user-agent'], req.ip);
   }
 }
@@ -186,10 +187,18 @@ authRoutes.post('/login/change-password', async (req: Request, res: Response, ne
 // identity so the login screen can offer "Continue as X".
 authRoutes.get('/trusted/peek', async (req: Request, res: Response, next) => {
   try {
+    res.set('Cache-Control', 'no-store');
+
+    // Browsers may omit Origin on same-origin GET requests.
+    if (!isTrustedDeviceOrigin(config.frontendUrl, req.get('origin'), true)) {
+      res.json({ trusted: false });
+      return;
+    }
+
     const prisma = req.app.locals.prisma;
     const user = await resolveTrustedCookie(prisma, req.cookies?.[TRUSTED_COOKIE_NAME]);
     if (!user || !(await trustedLoginAllowed(prisma, user, req.ip || ''))) {
-      clearTrustedCookie(res);
+      // A stale parallel request must not clear a newly rotated cookie.
       res.json({ trusted: false });
       return;
     }
@@ -201,15 +210,46 @@ authRoutes.get('/trusted/peek', async (req: Request, res: Response, next) => {
 authRoutes.post('/trusted/session', async (req: Request, res: Response, next) => {
   const journal = req.app.locals.connectionJournal;
   try {
-    const prisma = req.app.locals.prisma;
-    const user = await resolveTrustedCookie(prisma, req.cookies?.[TRUSTED_COOKIE_NAME]);
-    if (!user || !(await trustedLoginAllowed(prisma, user, req.ip || ''))) {
-      clearTrustedCookie(res);
-      throw new AppError(401, 'Trusted device not recognized');
+    res.set('Cache-Control', 'no-store');
+
+    // Never exchange a cookie for a session from an unknown browser origin.
+    if (!isTrustedDeviceOrigin(config.frontendUrl, req.get('origin'))) {
+      throw new AppError(403, 'Trusted device origin not allowed');
     }
-    journal?.recordWebLogin(user.username, req.ip || '', true);
-    res.json(await issueSession(prisma, user));
-  } catch (err) { next(err); }
+
+    const prisma = req.app.locals.prisma;
+    const cookieValue = req.cookies?.[TRUSTED_COOKIE_NAME];
+
+    // Token consumption and session issuance must succeed together.
+    const result = await prisma.$transaction(async (tx: any) => {
+      const user = await resolveTrustedCookie(tx, cookieValue);
+
+      if (!user || !(await trustedLoginAllowed(tx, user, req.ip || ''))) {
+        throw new AppError(401, 'Trusted device not recognized');
+      }
+
+      const rotated = await rotateTrustedCookie(tx, cookieValue, user.id);
+
+      if (!rotated) {
+        throw new AppError(401, 'Trusted device not recognized');
+      }
+
+      const session = await issueSession(tx, user);
+      return { user, rotated, session };
+    });
+
+    writeRotatedTrustedCookie(res, result.rotated);
+    journal?.recordWebLogin(result.user.username, req.ip || '', true);
+    res.json(result.session);
+  } catch (err) {
+    // SQLite transaction contention must fail closed, without clearing
+    // the successful request's replacement cookie.
+    if (err && typeof err === 'object' && 'code' in err &&
+        ['P1008', 'P2028', 'P2034'].includes(String(err.code))) {
+      return next(new AppError(503, 'Trusted device login temporarily unavailable'));
+    }
+    next(err);
+  }
 });
 
 authRoutes.post('/refresh', async (req: Request, res: Response, next) => {
@@ -309,7 +349,10 @@ authRoutes.get('/trusted', authMiddleware, async (req: Request, res: Response, n
     const prisma = req.app.locals.prisma;
     const split = currentSelector(req);
     const devices = await prisma.trustedDevice.findMany({
-      where: { userId: req.user!.id },
+      where: {
+        userId: req.user!.id,
+        selector: { startsWith: TRUSTED_SELECTOR_PREFIX },
+      },
       orderBy: { createdAt: 'desc' },
     });
     res.json({
