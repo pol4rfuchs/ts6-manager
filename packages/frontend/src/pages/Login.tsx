@@ -31,6 +31,11 @@ export default function Login() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [trustDevice, setTrustDevice] = useState(false);
+  const canTrustDevice = window.isSecureContext && (
+    window.location.protocol === 'https:' ||
+    (window.location.protocol === 'http:' &&
+      ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname))
+  );
   const [trustedName, setTrustedName] = useState('');
   const [samlEnabled, setSamlEnabled] = useState(false);
 
@@ -62,13 +67,13 @@ export default function Login() {
   };
 
   useEffect(() => {
-    if (isAuthenticated) return; // already signed in — no need to peek
+    if (isAuthenticated || !canTrustDevice) return; // already signed in — no need to peek
     authApi.trustedPeek()
       .then((res) => {
         if (res.trusted) { setTrustedName(res.displayName || res.username); setStep('trusted'); }
       })
       .catch(() => { /* no trusted device */ });
-  }, [isAuthenticated]);
+  }, [isAuthenticated, canTrustDevice]);
 
   useEffect(() => {
     authApi.samlStatus().then((s) => setSamlEnabled(s.enabled)).catch(() => {});
@@ -112,7 +117,7 @@ export default function Login() {
     setError('');
     setBusy(true);
     try {
-      await routeAuth(await authApi.login(username, password, trustDevice));
+      await routeAuth(await authApi.login(username, password, canTrustDevice && trustDevice));
     } catch {
       setError(t('login.invalidCredentials'));
     } finally {
@@ -126,7 +131,7 @@ export default function Login() {
     if (newPw !== confirmPw) { setError(t('login.passwordsDoNotMatch')); return; }
     setBusy(true);
     try {
-      await routeAuth(await authApi.loginChangePassword(changeToken, curPw, newPw, trustDevice));
+      await routeAuth(await authApi.loginChangePassword(changeToken, curPw, newPw, canTrustDevice && trustDevice));
     } catch (err: any) {
       setError(err.response?.data?.error || t('login.changeFailed'));
     } finally {
@@ -156,7 +161,7 @@ export default function Login() {
     setError('');
     setBusy(true);
     try {
-      finish(await authApi.loginMfa(mfaToken, code, trustDevice));
+      finish(await authApi.loginMfa(mfaToken, code, canTrustDevice && trustDevice));
     } catch {
       setError(t('login.invalidCode'));
     } finally {
@@ -219,6 +224,7 @@ export default function Login() {
                     <Label htmlFor="password" className="text-xs">{t('login.password')}</Label>
                     <Input id="password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="••••••••" autoComplete="current-password" />
                   </div>
+                  {canTrustDevice && (
                   <div className="space-y-2">
                     <label className="flex items-center gap-2 cursor-pointer select-none">
                       <Checkbox checked={trustDevice} onCheckedChange={(v) => setTrustDevice(v === true)} />
@@ -231,6 +237,7 @@ export default function Login() {
                       </div>
                     )}
                   </div>
+                  )}
                   <Button type="submit" className="w-full" disabled={busy || !username || !password}>
                     {busy ? <><Loader2 className="h-4 w-4 animate-spin" /> {t('login.signingIn')}</> : t('login.signIn')}
                   </Button>

@@ -86,6 +86,9 @@ Get started quickly with pre-built flow templates. Covers common use cases like 
 - Admins can require MFA per user and force a password change at next logon
 - "Trusted computer" option: a revocable 30-day cookie that skips both password and MFA on that device; trusted devices are listed and revocable from your account
   - Trusted-device cookies always use Secure and HttpOnly. Use HTTPS for network access; HTTP localhost remains supported by compatible browsers. Never expose the backend directly over unencrypted HTTP.
+  - Trusted Device V2 invalidates previously issued device credentials. Sign in once with your password and MFA (if enabled), then trust your device again. User accounts and MFA settings are unchanged.
+  - Successful trusted-device logins rotate the secret verifier atomically without extending the original 30-day expiration.
+  - Trusted Device requires an HTTPS frontend origin, or HTTP on localhost, 127.0.0.1 or ::1 for local development. Unencrypted LAN access does not support Trusted Device. Configure FRONTEND_URL to match the browser origin exactly. The external reverse proxy must enforce HTTPS; do not expose the backend directly to untrusted networks. Origin validation is not a substitute for transport encryption.
 - Configurable password policy (minimum length + complexity)
 - Per-user UI language (English, French, German, Spanish, Italian)
 - Optional SSO via SAML 2.0 (SP-initiated), shown as a "Sign in via SSO" button next to local login
