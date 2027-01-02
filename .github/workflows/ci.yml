@@ -60,6 +60,45 @@ jobs:
       - name: Build
         run: pnpm run build
 
+  browser-security:
+    name: Trusted Device browser security
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+
+      - name: Identify installed browser
+        run: |
+          browser="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
+          test -x "$browser"
+          "$browser" --version
+          echo "FOXLAB_CHROME=$browser" >> "$GITHUB_ENV"
+          openssl version
+
+      - name: Install existing locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client
+        run: pnpm db:generate
+
+      - name: Build common package
+        run: pnpm --filter @ts6/common run build
+
+      - name: Run real-browser security regression
+        run: pnpm --filter @ts6/backend exec vitest run --config vitest.browser.config.ts
+
   sidecar:
     name: Build, vet and scan Go sidecar
     runs-on: ubuntu-latest
