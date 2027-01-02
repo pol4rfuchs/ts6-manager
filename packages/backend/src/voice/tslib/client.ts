@@ -65,6 +65,8 @@ interface ResendPacket {
   packetId: number;
   firstSend: number;
   lastSend: number;
+  // Only a dummy-encrypted clientek may receive a late bootstrap ACK.
+  bootstrapAck?: boolean;
 }
 
 export interface Ts3ClientOptions {
@@ -367,6 +369,9 @@ export class Ts3Client extends EventEmitter {
         packetId: id,
         firstSend: Date.now(),
         lastSend: Date.now(),
+        bootstrapAck: !this.cryptoInitComplete && this.state === "handshake" &&
+          packetType === PacketType.Command && gen === 0 && id <= 2 &&
+          data.subarray(0, 9).equals(Buffer.from("clientek ", "ascii")),
       });
     }
 
@@ -443,26 +448,36 @@ export class Ts3Client extends EventEmitter {
       return raw.subarray(MAC_LEN + S2C_HEADER_LEN);
     }
 
+    // Never silently revert to static keys if session crypto state is incomplete.
+    if (this.cryptoInitComplete && !this.ivStruct) return null;
+
     if (flags & FLAG_UNENCRYPTED) {
-      // Verify fake signature
+      // TeamSpeak command packets must be encrypted, including during bootstrap.
+      if (packetType === PacketType.Command || packetType === PacketType.CommandLow) return null;
+      // Preserve the protocol's unencrypted packet types (e.g. voice and ping).
       if (this.cryptoInitComplete) {
         if (!this.fakeSignature.equals(raw.subarray(0, MAC_LEN))) return null;
       }
       return raw.subarray(MAC_LEN + S2C_HEADER_LEN);
     }
 
-    // Try current key mode first
+    // Bootstrap uses the protocol-defined dummy key; established sessions use
+    // session-derived keys. Session-key decryption is always attempted first.
     const result = this.tryDecrypt(raw, packetType, packetId, gen, false);
     if (result) return result;
 
-    // Always try the other key mode as fallback
+    // TSLib allows a compatibility exception for early ACKs because clientek
+    // and clientinit use different key modes and their ACKs can arrive out of order.
+    // Narrow this further to a pending dummy-encrypted clientek and generation zero.
+    if (!this.cryptoInitComplete || packetType !== PacketType.Ack || gen !== 0 ||
+        packetId > 2 || raw.length !== MAC_LEN + S2C_HEADER_LEN + 2) return null;
     const fallback = this.tryDecrypt(raw, packetType, packetId, gen, true);
-    if (fallback) {
-      this.emit("debug", `Decrypted type=${packetType} id=${packetId} with ${this.cryptoInitComplete ? "DUMMY" : "REAL"} key (fallback)`);
-      return fallback;
-    }
+    if (!fallback || fallback.length !== 2) return null;
+    const pending = this.resendMap.get(fallback.readUInt16BE(0));
+    if (!pending?.bootstrapAck || Date.now() - pending.firstSend > 30000) return null;
 
-    return null;
+    this.emit("debug", "Accepted pending bootstrap ACK");
+    return fallback;
   }
 
   private tryDecrypt(
@@ -495,7 +510,7 @@ export class Ts3Client extends EventEmitter {
     packetType: PacketType
   ): { key: Buffer; nonce: Buffer } {
     if (!this.ivStruct) {
-      return { key: DUMMY_KEY, nonce: DUMMY_NONCE };
+      throw new Error("Missing session cryptographic state");
     }
     return deriveKeyNonce(fromServer, packetId, gen, packetType, this.ivStruct);
   }
