@@ -26,6 +26,7 @@ import {
 } from "./license.js";
 import { buildCommand, parseCommand, type ParsedCommand } from "./commands.js";
 import { qlzDecompress } from "./quicklz.js";
+import { verifyServerProof } from "./server-proof.js";
 
 // Packet types
 export const enum PacketType {
@@ -107,6 +108,7 @@ export class Ts3Client extends EventEmitter {
   private fakeSignature = Buffer.alloc(MAC_LEN, 0);
   private keyNonceCache = new Map<number, { key: Buffer; nonce: Buffer; gen: number }>();
   private alphaTmp: Buffer | null = null;
+  private modernHandshakeAlpha: Buffer | null = null;
 
   // Client ID assigned by server
   private clientId = 0;
@@ -140,6 +142,8 @@ export class Ts3Client extends EventEmitter {
     this.opts = opts;
     this.state = "init";
     this.cryptoInitComplete = false;
+    this.alphaTmp = null;
+    this.modernHandshakeAlpha = null;
     this.ivStruct = null;
     this.fakeSignature.fill(0);
     this.keyNonceCache.clear();
@@ -824,32 +828,31 @@ export class Ts3Client extends EventEmitter {
   // ====== Crypto Init (New Protocol - initivexpand2) ======
 
   private async handleInitIvExpand2(params: Record<string, string>): Promise<void> {
-    if (this.cryptoInitComplete || !this.alphaTmp) {
-      this.emit("debug", "Ignoring duplicate initivexpand2");
+    const alpha = this.alphaTmp;
+    if (this.state !== "handshake" || this.cryptoInitComplete || !alpha || this.modernHandshakeAlpha === alpha) {
+      this.emit("debug", "Ignoring unexpected or duplicate initivexpand2");
       return;
     }
+    this.modernHandshakeAlpha = alpha;
+    let initialized = false;
+    const stillCurrent = () => this.state === "handshake" && this.alphaTmp === alpha && !this.cryptoInitComplete;
     this.initResend = null;
     this.emit("debug", "Processing initivexpand2 (new protocol)");
 
-    const { l: license, beta, omega, proof: _proof } = params;
-    if (!license || !beta || !omega) {
-      this.emit("error", new Error("Missing initivexpand2 parameters"));
-      return;
-    }
-
-    const betaBytes = Buffer.from(beta, "base64");
-    const licenseBytes = Buffer.from(license, "base64");
-
-    this.emit("debug", "Skipping proof verification");
-
     try {
+      // Verify the license signature before parsing it or sending client credentials.
+      // This authenticates the signature against the supplied omega key, not a pinned server identity.
+      const { licenseBytes, betaBytes } = verifyServerProof(params);
+      this.emit("debug", "Server proof verified");
       this.emit("debug", `License received (${licenseBytes.length} bytes)`);
       const blocks = parseLicense(licenseBytes);
       this.emit("debug", `Parsed ${blocks.length} license blocks`);
       const serverKey = await deriveLicenseKey(blocks);
+      if (!stillCurrent()) return;
       this.emit("debug", "Derived server key");
 
       const { publicKey: tempPub, privateKey: tempPriv } = await generateTemporaryKey();
+      if (!stillCurrent()) return;
 
       const ekBase64 = tempPub.toString("base64");
       const toSign = Buffer.concat([tempPub, betaBytes]);
@@ -863,10 +866,11 @@ export class Ts3Client extends EventEmitter {
       this.sendCommand(clientEkCmd);
 
       const sharedData = await getSharedSecret2(serverKey, tempPriv);
+      if (!stillCurrent()) return;
       this.emit("debug", "Shared secret derived");
 
       this.ivStruct = Buffer.from(sharedData);
-      xorInto(this.ivStruct, this.alphaTmp!, 10);
+      xorInto(this.ivStruct, alpha, 10);
       xorInto(this.ivStruct.subarray(10), betaBytes, betaBytes.length);
 
       const sig = sha1(this.ivStruct);
@@ -875,10 +879,20 @@ export class Ts3Client extends EventEmitter {
 
       this.cryptoInitComplete = true;
       this.alphaTmp = null;
+      initialized = true;
 
       this.sendClientInit();
-    } catch (e) {
-      this.emit("error", e);
+    } catch {
+      if (!stillCurrent() && !initialized) return;
+      this.alphaTmp = null;
+      this.ivStruct = null;
+      this.fakeSignature.fill(0);
+      this.cryptoInitComplete = false;
+      this.forceClose();
+      // No raw parser, key, or signature material in the error event.
+      this.emit("error", new Error("TeamSpeak server proof or handshake validation failed"));
+    } finally {
+      if (this.modernHandshakeAlpha === alpha) this.modernHandshakeAlpha = null;
     }
   }
 
