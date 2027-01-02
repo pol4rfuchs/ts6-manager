@@ -52,13 +52,19 @@ try {
  * HTTP(S) and reconnects after a dropped connection; seeking uses range
  * requests, so the server has to support them.
  */
-export function buildFileDecodeArgs(input: string, startSeconds: number = 0, opts: { remote?: boolean } = {}): string[] {
+export function buildFileDecodeArgs(input: string, startSeconds: number = 0, opts: { remote?: boolean; relay?: boolean } = {}): string[] {
   return [
     "-nostdin",
     "-threads", FFMPEG_THREADS,
     ...(opts.remote
       ? [
-          "-protocol_whitelist", "http,https,tcp,tls,crypto",
+          "-protocol_whitelist", opts.relay
+            ? "http,tcp"
+            : "http,https,tcp,tls,crypto",
+          ...(opts.relay ? [
+            "-format_whitelist",
+            "mp3,flac,wav,ogg,aac,mov,mp4,m4a,3gp,3g2,mj2,asf,aiff,matroska,webm,ape,wv",
+          ] : []),
           "-reconnect", "1",
           "-reconnect_streamed", "1",
           "-reconnect_delay_max", "5",
@@ -153,10 +159,30 @@ export class AudioPipeline {
    * Returns a readable stdout stream + kill function. Constant memory:
    * the file is decoded as it is consumed (pipe backpressure).
    */
-  toPcmFileStream(input: string, startSeconds: number = 0, opts: { remote?: boolean } = {}): { stdout: Readable; process: ChildProcess; kill: () => void } {
+  toPcmFileStream(input: string, startSeconds: number = 0, opts: { remote?: boolean; relay?: boolean } = {}): { stdout: Readable; process: ChildProcess; kill: () => void } {
     const args = buildFileDecodeArgs(input, startSeconds, opts);
 
-    const ffmpeg = spawn("ffmpeg", args, { shell: false });
+    let env = process.env;
+
+    if (opts.relay) {
+      // Never send the local relay capability through an external proxy.
+      env = { ...process.env };
+
+      for (const name of Object.keys(env)) {
+        if (/^(http|https|all|no)_proxy$/i.test(name)) {
+          delete env[name];
+        }
+      }
+
+      env.no_proxy = '127.0.0.1';
+    }
+
+    const ffmpeg = spawn("ffmpeg", args, { shell: false, env });
+
+    if (opts.relay) {
+      // Drain decoder diagnostics without logging the relay token.
+      ffmpeg.stderr.resume();
+    }
     return {
       stdout: ffmpeg.stdout,
       process: ffmpeg,

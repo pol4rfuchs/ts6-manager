@@ -1,5 +1,6 @@
 import { isNavidromePath, navidromeTrackId } from './audio/navidrome.js';
 import { PlaybackStartError } from './playback-error.js';
+import type { NavidromeRelay } from './audio/navidrome-relay.js';
 
 /**
  * Decides how a Navidrome track is read: a local file when the music folder is
@@ -19,6 +20,8 @@ export interface PlaybackInput {
   input: string;
   /** True when `input` is a URL on a remote server. */
   remote: boolean;
+  /** Open only when playback starts, never during queue preflight. */
+  openRelay?: () => Promise<NavidromeRelay>;
 }
 
 /**

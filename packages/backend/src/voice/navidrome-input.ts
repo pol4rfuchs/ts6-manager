@@ -1,4 +1,5 @@
-import { buildStreamUrl, type NavidromeConfig } from './audio/navidrome.js';
+import { buildStreamUrl, prepareApiKeyDownloadRequest, type NavidromeConfig } from './audio/navidrome.js';
+import { createNavidromeRelay } from './audio/navidrome-relay.js';
 import { resolveLocalFile } from './audio/navidrome-local.js';
 import type { NavidromeInputResolver } from './stream-source.js';
 import { PlaybackStartError } from './playback-error.js';
@@ -43,6 +44,18 @@ export function createNavidromeInputResolver(deps: NavidromeInputDeps): Navidrom
       // No paths in the log: the reported one is data from a remote server
       deps.log?.(`[Navidrome] track ${trackId}: not readable in the music folder, streaming over HTTP`);
     }
+    if (cfg.authMode === 'apiKey') {
+      // Validate configuration before touching the queue.
+      prepareApiKeyDownloadRequest(cfg, trackId);
+
+      // Do not open a listener until the bot actually starts playback.
+      return {
+        input: 'navidrome:' + trackId,
+        remote: true,
+        openRelay: () => createNavidromeRelay(cfg, trackId),
+      };
+    }
+
     return { input: buildStreamUrl(cfg, trackId), remote: true };
   };
 }
