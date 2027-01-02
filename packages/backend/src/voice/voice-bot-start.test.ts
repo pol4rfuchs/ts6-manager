@@ -145,3 +145,152 @@ describe('starting a track', () => {
     bot.stopPlayback();
   });
 });
+
+describe('Navidrome relay lifecycle', () => {
+  const localUrl = 'http://127.0.0.1:12345/audio/dummy-ticket';
+
+  it('opens the relay on play and disposes it on stop', async () => {
+    const ff = fakeFfmpeg();
+    const { bot } = makeBot(ff);
+    const dispose = vi.fn();
+    const openRelay = vi.fn(async () => ({ url: localUrl, dispose }));
+
+    const playing = bot.play(item('navidrome:T1'), {
+      input: 'navidrome:T1',
+      remote: true,
+      openRelay,
+    });
+
+    try {
+      setImmediate(() => ff.stdout.write(Buffer.alloc(3840)));
+
+      await playing;
+
+      expect(openRelay).toHaveBeenCalledTimes(1);
+      expect(bot.pipeline.toPcmFileStream).toHaveBeenCalledWith(
+        localUrl, 0, { remote: true, relay: true }
+      );
+
+      expect(dispose).not.toHaveBeenCalled();
+    } finally {
+      bot.stopAudio();
+    }
+
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases the relay when decoding fails before audio', async () => {
+    const ff = fakeFfmpeg();
+    const { bot } = makeBot(ff);
+    const dispose = vi.fn();
+
+    const playing = bot.play(item('navidrome:T1'), {
+      input: 'navidrome:T1',
+      remote: true,
+      openRelay: async () => ({ url: localUrl, dispose }),
+    });
+
+    setImmediate(() => ff.process.emit('close', 1));
+
+    await expect(playing).rejects.toThrow(MSG_NAVIDROME_NO_AUDIO);
+
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(bot.status).toBe('connected');
+  });
+
+  it('keeps the same relay during seek', async () => {
+    const ff = fakeFfmpeg();
+    const second = fakeFfmpeg();
+    const { bot } = makeBot(ff);
+    const dispose = vi.fn();
+    const openRelay = vi.fn(async () => ({ url: localUrl, dispose }));
+
+    const playing = bot.play(item('navidrome:T1'), {
+      input: 'navidrome:T1',
+      remote: true,
+      openRelay,
+    });
+
+    try {
+      setImmediate(() => ff.stdout.write(Buffer.alloc(3840)));
+      await playing;
+
+      bot.pipeline.toPcmFileStream = vi.fn(() => second);
+      bot.seek(10);
+
+      second.stdout.write(Buffer.alloc(3840));
+
+      expect(openRelay).toHaveBeenCalledTimes(1);
+      expect(dispose).not.toHaveBeenCalled();
+
+      expect(bot.pipeline.toPcmFileStream).toHaveBeenCalledWith(
+        localUrl, 10, { remote: true, relay: true }
+      );
+    } finally {
+      bot.stopAudio();
+    }
+
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('disposes a relay that opens after playback was cancelled', async () => {
+    const ff = fakeFfmpeg();
+    const { bot } = makeBot(ff);
+    const dispose = vi.fn();
+
+    let finish!: (relay: {
+      url: string;
+      dispose: () => void;
+    }) => void;
+
+    const pending = new Promise<{
+      url: string;
+      dispose: () => void;
+    }>(resolve => { finish = resolve; });
+
+    const playing = bot.play(item('navidrome:T1'), {
+      input: 'navidrome:T1',
+      remote: true,
+      openRelay: () => pending,
+    });
+
+    const result = expect(playing).rejects.toThrow(
+      'Playback request superseded'
+    );
+
+    bot.stopAudio();
+
+    finish({ url: localUrl, dispose });
+
+    await result;
+
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(bot.pipeline.toPcmFileStream).not.toHaveBeenCalled();
+  });
+
+  it('disposes the relay at natural track end', async () => {
+    const ff = fakeFfmpeg();
+    const { bot } = makeBot(ff);
+    const dispose = vi.fn();
+    const track = item('navidrome:T1');
+
+    const playing = bot.play(track, {
+      input: 'navidrome:T1',
+      remote: true,
+      openRelay: async () => ({ url: localUrl, dispose }),
+    });
+
+    try {
+      setImmediate(() => ff.stdout.write(Buffer.alloc(3840)));
+      await playing;
+
+      bot.endOfTrack(track);
+
+      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(bot.currentRelay).toBeNull();
+      expect(bot.currentPlayback).toBeNull();
+    } finally {
+      bot.stopAudio();
+    }
+  });
+});

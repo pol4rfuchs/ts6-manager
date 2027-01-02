@@ -11,6 +11,7 @@ import { STREAM_PRESETS, DEFAULT_PRESET, type VideoViewerInfo, type VideoStreamS
 import { getCookieArgs, runYtDlp, assertSafeUrl, isVideoPlatformUrl } from './audio/youtube.js';
 import { validateUrl } from '../utils/url-validator.js';
 import { resolvePlaybackInput, type PlaybackInput } from './stream-source.js';
+import type { NavidromeRelay } from './audio/navidrome-relay.js';
 import { PcmBuffer, resolveWaterMarks } from './pcm-buffer.js';
 import { PlaybackStartError, MSG_TRACK_UNREADABLE, MSG_NAVIDROME_NO_AUDIO } from './playback-error.js';
 
@@ -135,6 +136,8 @@ export class VoiceBot extends EventEmitter {
   private _videoStreaming: boolean = false;
   private _activeStreamId: string | null = null;
   private currentPlayback: PlaybackInput | null = null;
+  private currentRelay: NavidromeRelay | null = null;
+  private playRequestEpoch = 0;
   private _videoSource: string | null = null;
   private _videoPreset: string = DEFAULT_PRESET;
   private _videoFramerate: number = STREAM_PRESETS[DEFAULT_PRESET]?.framerate ?? 30;
@@ -386,10 +389,41 @@ export class VoiceBot extends EventEmitter {
 
     // Resolve first: a track streamed from Navidrome fails here (not configured)
     // without disturbing what is playing now.
-    const playback = resolved ?? (await resolvePlaybackInput(item.filePath));
+    const requestEpoch = ++this.playRequestEpoch;
+    const source = resolved ?? (await resolvePlaybackInput(item.filePath));
 
-    this.stopIcyPolling();
-    this.stopPlayback();
+    if (requestEpoch !== this.playRequestEpoch) {
+      throw new PlaybackStartError('Playback request superseded');
+    }
+
+    let relay: NavidromeRelay | null = null;
+
+    if (source.openRelay) {
+      try {
+        relay = await source.openRelay();
+      } catch {
+        throw new PlaybackStartError('Navidrome secure relay could not be started');
+      }
+    }
+
+    if (requestEpoch !== this.playRequestEpoch) {
+      relay?.dispose();
+      throw new PlaybackStartError('Playback request superseded');
+    }
+
+    const playback: PlaybackInput = relay
+      ? { input: relay.url, remote: true }
+      : { input: source.input, remote: source.remote };
+
+    try {
+      this.stopIcyPolling();
+      this.stopPlayback();
+    } catch (err) {
+      relay?.dispose();
+      throw err;
+    }
+
+    this.currentRelay = relay;
     this.currentPlayback = playback;
     this._nowPlaying = item;
     this._status = 'playing';
@@ -397,17 +431,31 @@ export class VoiceBot extends EventEmitter {
     this.emit('nowPlaying', item);
     this.updateNowPlayingNickname(item.title);
 
+    let startEpoch = this.streamEpoch;
+
     try {
       // Streamed playback: ffmpeg decodes while we play. The decoded audio waits in a
       // bounded buffer (PcmBuffer): ffmpeg is paused when it holds about 20 s and
       // continues at 10 s, so memory stays constant however long the track is.
       const started = this.startFileStream(item, 0);
+      startEpoch = this.streamEpoch;
       this.startFilePlaybackLoop(item);
       // Playback is already running; this only keeps the call open until the first audio
       // arrives (milliseconds) so that a track that cannot be read is reported to the caller.
       await started;
     } catch (err) {
-      this.abortStart();
+      // A stale decoder must never stop its replacement.
+      if (
+        this.currentPlayback === playback &&
+        this.streamEpoch === startEpoch
+      ) {
+        this.abortStart();
+      }
+
+      if (relay && !(err instanceof PlaybackStartError)) {
+        throw new PlaybackStartError(MSG_NAVIDROME_NO_AUDIO);
+      }
+
       throw err;
     }
   }
@@ -432,7 +480,14 @@ export class VoiceBot extends EventEmitter {
   private startFileStream(item: QueueItem, startSeconds: number): Promise<void> {
     // The URL of a streamed track carries a token: it is never logged, `item.filePath` is
     const playback = this.currentPlayback ?? { input: item.filePath, remote: false };
-    const stream = this.pipeline.toPcmFileStream(playback.input, startSeconds, { remote: playback.remote });
+    const stream = this.pipeline.toPcmFileStream(
+      playback.input,
+      startSeconds,
+      {
+        remote: playback.remote,
+        ...(this.currentRelay ? { relay: true } : {}),
+      }
+    );
     const sEpoch = ++this.streamEpoch;
 
     this.streamKill = stream.kill;
@@ -479,8 +534,16 @@ export class VoiceBot extends EventEmitter {
     stream.process.on('error', (err) => {
       if (sEpoch !== this.streamEpoch) return;
       this.fileDecodeDone = true;
-      if (!gotAudio) settle.fail(new PlaybackStartError(failMessage, { cause: err }));
-      else this.emit('error', err);
+      if (!gotAudio) {
+        settle.fail(new PlaybackStartError(
+          failMessage,
+          this.currentRelay ? undefined : { cause: err }
+        ));
+      } else {
+        this.emit('error', this.currentRelay
+          ? new PlaybackStartError(failMessage)
+          : err);
+      }
     });
 
     return started;
@@ -630,17 +693,36 @@ export class VoiceBot extends EventEmitter {
 
     const target = Math.max(0, item.duration ? Math.min(seconds, Math.max(0, item.duration - 1)) : seconds);
 
-    // Replace the decode ffmpeg with one starting at the target position
+    // Replace only the decoder. Keep the current relay for seeking.
     this.clearTimer();
+    this.streamEpoch++;
+
     if (this.streamKill) {
       this.streamKill();
       this.streamKill = null;
     }
-    this.startFileStream(item, target).catch((err) => {
-      // The track cannot be read at that position: back to "connected" and tell the manager
+
+    const relay = this.currentRelay;
+
+    try {
+      const started = this.startFileStream(item, target);
+      const seekEpoch = this.streamEpoch;
+
+      started.catch((err) => {
+        if (seekEpoch !== this.streamEpoch) return;
+
+        this.abortStart();
+        this.emit('error', relay
+          ? new PlaybackStartError(MSG_NAVIDROME_NO_AUDIO)
+          : err);
+      });
+    } catch (err) {
       this.abortStart();
-      this.emit('error', err);
-    });
+      this.emit('error', relay
+        ? new PlaybackStartError(MSG_NAVIDROME_NO_AUDIO)
+        : err);
+      return;
+    }
 
     if (this._status === 'playing') {
       this.startFilePlaybackLoop(item);
@@ -752,6 +834,7 @@ export class VoiceBot extends EventEmitter {
     this.clearTimer();
     try { this.streamKill?.(); } catch { /* already gone */ }
     this.streamKill = null;
+    this.releaseCurrentRelay();
     this.pcm.clear();
     this.fileStdout = null;
     this.fileDecodeDone = false;
@@ -848,6 +931,7 @@ export class VoiceBot extends EventEmitter {
       this.streamKill();
       this.streamKill = null;
     }
+    this.releaseCurrentRelay();
     this.fileStdout = null;
     this.fileDecodeDone = false;
     this.pcm.clear();
@@ -877,10 +961,20 @@ export class VoiceBot extends EventEmitter {
     }
   }
 
+  private releaseCurrentRelay(): void {
+    this.playRequestEpoch++;
+    this.currentPlayback = null;
+
+    const relay = this.currentRelay;
+    this.currentRelay = null;
+
+    relay?.dispose();
+  }
+
   private stopPlayback(): void {
     this.clearTimer();
     this.streamEpoch++; // orphan any pending stdout/close handlers
-    this.currentPlayback = null;
+    this.releaseCurrentRelay();
 
     // Kill decode/streaming FFmpeg if active
     if (this.streamKill) {

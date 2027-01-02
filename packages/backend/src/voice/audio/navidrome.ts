@@ -6,14 +6,29 @@ import { createHash, randomBytes } from 'crypto';
  * reads them from Navidrome while they play.
  */
 
-export interface NavidromeConfig {
+interface NavidromeBaseConfig {
   url: string;
-  username: string;
-  password: string;
   requestTimeoutMs?: number;
-  /** Where the manager sees the Navidrome music folder (local folder mode); empty = stream over HTTP. */
   musicFolder?: string | null;
 }
+
+export interface NavidromePasswordConfig extends NavidromeBaseConfig {
+  authMode?: 'password';
+  username: string;
+  password: string;
+  apiKey?: never;
+}
+
+export interface NavidromeApiKeyConfig extends NavidromeBaseConfig {
+  authMode: 'apiKey';
+  apiKey: string;
+  username?: never;
+  password?: never;
+}
+
+export type NavidromeConfig =
+  | NavidromePasswordConfig
+  | NavidromeApiKeyConfig;
 
 /** Prefix of `Song.filePath` / `QueueItem.filePath` for a track that is streamed from Navidrome. */
 export const NAVIDROME_PATH_PREFIX = 'navidrome:';
@@ -54,7 +69,16 @@ export function navidromeErrorText(message: string): string {
 }
 
 export function normalizeBaseUrl(raw: string): string {
-  const u = new URL(String(raw || '').trim());
+  let u: URL;
+  try {
+    u = new URL(String(raw || '').trim());
+  } catch {
+    throw new Error('Invalid Navidrome URL');
+  }
+
+  if (u.username || u.password) {
+    throw new Error('Navidrome URL must not contain credentials');
+  }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') {
     throw new Error('Navidrome URL must start with http:// or https://');
   }
@@ -68,10 +92,76 @@ export function buildAuthParams(username: string, password: string, salt = rando
   return new URLSearchParams({ u: username, t: token, s: salt, v: API_VERSION, c: CLIENT_NAME, f: 'json' });
 }
 
-function buildUrl(cfg: NavidromeConfig, endpoint: string, extra: Record<string, string> = {}): string {
+function buildUrl(cfg: NavidromePasswordConfig, endpoint: string, extra: Record<string, string> = {}): string {
   const params = buildAuthParams(cfg.username, cfg.password);
   for (const [k, v] of Object.entries(extra)) params.set(k, v);
   return `${normalizeBaseUrl(cfg.url)}/rest/${endpoint}?${params.toString()}`;
+}
+
+/**
+ * API keys are independent bearer credentials.
+ * Never place them in a URL or fall back to password authentication.
+ */
+function buildApiKeyRequest(
+  cfg: NavidromeApiKeyConfig,
+  endpoint: string,
+  extra: Record<string, string> = {}
+): { url: string; init: RequestInit } {
+  const base = normalizeBaseUrl(cfg.url);
+
+  if (new URL(base).protocol !== 'https:') {
+    throw new Error('Navidrome API-key authentication requires HTTPS');
+  }
+
+  if (
+    typeof cfg.apiKey !== 'string' ||
+    !cfg.apiKey ||
+    cfg.apiKey.length > 4096 ||
+    /\s/.test(cfg.apiKey)
+  ) {
+    throw new Error('Invalid Navidrome API key');
+  }
+
+  const params = new URLSearchParams(extra);
+  params.set('apiKey', cfg.apiKey);
+  params.set('v', API_VERSION);
+  params.set('c', CLIENT_NAME);
+  params.set('f', 'json');
+
+  for (const name of ['u', 'p', 't', 's']) {
+    params.delete(name);
+  }
+
+  return {
+    url: base + '/rest/' + endpoint,
+    init: {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: params,
+      redirect: 'error',
+    },
+  };
+}
+
+/**
+ * Prepare an authenticated download without putting the API key in the URL.
+ * Only the backend relay may consume this request.
+ */
+export function prepareApiKeyDownloadRequest(
+  cfg: NavidromeApiKeyConfig,
+  trackId: string
+): { url: string; init: RequestInit } {
+  if (
+    typeof trackId !== 'string' ||
+    !trackId ||
+    trackId.length > 1024
+  ) {
+    throw new Error('Invalid Navidrome track ID');
+  }
+
+  return buildApiKeyRequest(cfg, 'download', { id: trackId });
 }
 
 export const MSG_UNREACHABLE = 'Navidrome is not reachable. Check the URL and port.';
@@ -91,22 +181,51 @@ export function describeNetworkError(err: unknown): string {
   return MSG_UNREACHABLE;
 }
 
-async function request(url: string, timeoutMs: number): Promise<Response> {
+async function request(url: string, timeoutMs: number, init: RequestInit = {}): Promise<Response> {
   try {
-    return await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    return await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
   } catch (err) {
-    throw new Error(describeNetworkError(err), { cause: err });
+    // Raw upstream errors may contain sensitive credentials.
+    // eslint-disable-next-line preserve-caught-error -- Intentional security sanitization.
+    throw new Error(describeNetworkError(err));
   }
 }
 
 async function call(cfg: NavidromeConfig, endpoint: string, extra: Record<string, string> = {}): Promise<any> {
-  const res = await request(buildUrl(cfg, endpoint, extra), cfg.requestTimeoutMs ?? 15000);
+  const timeout = cfg.requestTimeoutMs ?? 15000;
+  let res: Response;
+
+  if (cfg.authMode === 'apiKey') {
+    const prepared = buildApiKeyRequest(cfg, endpoint, extra);
+    res = await request(prepared.url, timeout, prepared.init);
+  } else {
+    res = await request(buildUrl(cfg, endpoint, extra), timeout);
+  }
   if (!res.ok) throw new Error(`Navidrome answered HTTP ${res.status}`);
   // A wrong path often answers 200 with an HTML page; that is not JSON
   const body: any = await res.json().catch(() => null);
   const sr = body?.['subsonic-response'];
   if (!sr) throw new Error('Not a Subsonic response (check the URL)');
-  if (sr.status !== 'ok') throw new Error(sr.error?.message || `Subsonic error ${sr.error?.code ?? ''}`.trim());
+  if (sr.status !== 'ok') {
+    if (cfg.authMode === 'apiKey') {
+      // Never pass arbitrary upstream error messages to the UI or logs.
+      switch (sr.error?.code) {
+        case 43:
+          throw new Error('Navidrome rejected mixed credentials');
+        case 40:
+        case 44:
+          throw new Error('Navidrome API key rejected');
+        case 50:
+          throw new Error('Navidrome permission denied');
+        case 70:
+          throw new Error('Navidrome item not found');
+        default:
+          throw new Error('Navidrome API request failed');
+      }
+    }
+
+    throw new Error(sr.error?.message || 'Subsonic request failed');
+  }
   return sr;
 }
 
@@ -175,5 +294,10 @@ export async function getTrack(cfg: NavidromeConfig, id: string): Promise<Navidr
  * the password. Do not log it.
  */
 export function buildStreamUrl(cfg: NavidromeConfig, trackId: string): string {
+  if (cfg.authMode === 'apiKey') {
+    // Fail closed until the credential-free local relay is available.
+    throw new Error('Navidrome API-key streaming requires the secure relay');
+  }
+
   return buildUrl(cfg, 'download', { id: trackId });
 }

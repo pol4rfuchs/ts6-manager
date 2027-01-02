@@ -99,3 +99,174 @@ describe('navidrome connection test reports the folder', () => {
     }
   });
 });
+
+describe('Navidrome API-key settings', () => {
+  const key = 'nds_' + 'a'.repeat(22);
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('keeps existing installations in password mode', async () => {
+    const { app } = makeApp();
+    const result = await call(app, 'GET', '/api/navidrome/settings');
+
+    expect(result.body.authMode).toBe('password');
+    expect(result.body.hasPassword).toBe(true);
+    expect(result.body.hasApiKey).toBe(false);
+  });
+
+  it('encrypts API key and clears inactive credentials', async () => {
+    const { app, row } = makeApp();
+
+    const saved = await call(app, 'PUT', '/api/navidrome/settings', {
+      authMode: 'apiKey',
+      url: 'https://music.example.test',
+      apiKey: key,
+    });
+
+    expect(saved.status).toBe(200);
+    expect(row.apiKey).toMatch(/^enc:/);
+    expect(row.apiKey).not.toContain(key);
+    expect(row.password).toBeNull();
+    expect(row.username).toBeNull();
+
+    const got = await call(app, 'GET', '/api/navidrome/settings');
+
+    expect(got.body.authMode).toBe('apiKey');
+    expect(got.body.hasApiKey).toBe(true);
+    expect(got.body.hasPassword).toBe(false);
+    expect(got.body.apiKey).toBeUndefined();
+    expect(got.body.password).toBeUndefined();
+    expect(JSON.stringify(got.body)).not.toContain(key);
+  });
+
+  it('rejects HTTP in API-key mode', async () => {
+    const { app } = makeApp();
+
+    const result = await call(app, 'PUT', '/api/navidrome/settings', {
+      authMode: 'apiKey',
+      url: 'http://music.example.test',
+      apiKey: key,
+    });
+
+    expect(result.status).toBe(400);
+  });
+
+  it('rejects mixed credentials', async () => {
+    const { app } = makeApp();
+
+    const result = await call(app, 'PUT', '/api/navidrome/settings', {
+      authMode: 'apiKey',
+      url: 'https://music.example.test',
+      apiKey: key,
+      username: 'alice',
+      password: 'legacy',
+    });
+
+    expect(result.status).toBe(400);
+  });
+
+  it('rejects unknown authentication modes', async () => {
+    const { app } = makeApp();
+
+    const result = await call(app, 'PUT', '/api/navidrome/settings', {
+      authMode: 'unknown',
+    });
+
+    expect(result.status).toBe(400);
+  });
+
+  it('requires a new key when changing the upstream URL', async () => {
+    const previous = encrypt(key);
+
+    const { app, row } = makeApp({
+      authMode: 'apiKey',
+      url: 'https://music.example.test',
+      apiKey: previous,
+      username: null,
+      password: null,
+    });
+
+    const rejected = await call(app, 'PUT', '/api/navidrome/settings', {
+      url: 'https://other.example.test',
+    });
+
+    expect(rejected.status).toBe(400);
+    expect(row.url).toBe('https://music.example.test');
+    expect(row.apiKey).toBe(previous);
+  });
+
+  it('preserves encrypted key when only other settings change', async () => {
+    const previous = encrypt(key);
+
+    const { app, row } = makeApp({
+      authMode: 'apiKey',
+      url: 'https://music.example.test',
+      apiKey: previous,
+      username: null,
+      password: null,
+    });
+
+    const result = await call(app, 'PUT', '/api/navidrome/settings', {
+      enabled: false,
+      musicFolder: '/media/music',
+    });
+
+    expect(result.status).toBe(200);
+    expect(row.apiKey).toBe(previous);
+    expect(row.enabled).toBe(false);
+  });
+
+  it('switching back requires password and removes the API key', async () => {
+    const { app, row } = makeApp({
+      authMode: 'apiKey',
+      url: 'https://music.example.test',
+      apiKey: encrypt(key),
+      username: null,
+      password: null,
+    });
+
+    const rejected = await call(app, 'PUT', '/api/navidrome/settings', {
+      authMode: 'password',
+    });
+
+    expect(rejected.status).toBe(400);
+
+    const saved = await call(app, 'PUT', '/api/navidrome/settings', {
+      authMode: 'password',
+      username: 'alice',
+      password: 'new-password',
+    });
+
+    expect(saved.status).toBe(200);
+    expect(row.apiKey).toBeNull();
+    expect(row.password).toMatch(/^enc:/);
+  });
+
+  it('tests saved API-key authentication even when disabled', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      'subsonic-response': { status: 'ok', version: '1.16.1' },
+    })));
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { app } = makeApp({
+      enabled: false,
+      authMode: 'apiKey',
+      url: 'https://music.example.test',
+      apiKey: encrypt(key),
+      username: null,
+      password: null,
+    });
+
+    const result = await call(app, 'POST', '/api/navidrome/test', {});
+
+    expect(result.status).toBe(200);
+
+    const [url, init] = fetchMock.mock.calls[0] as unknown as
+      [string, RequestInit];
+
+    expect(url).not.toContain(key);
+    expect(init.method).toBe('POST');
+    expect((init.body as URLSearchParams).get('apiKey')).toBe(key);
+  });
+});

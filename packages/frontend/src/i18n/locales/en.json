@@ -404,7 +404,7 @@
     },
     "navidrome": {
       "title": "Navidrome",
-      "description": "Use a Navidrome (Subsonic) server as a music source. Search it in the music library and add tracks; they are copied into the manager's music folder and then play like any other song. Use the address the manager can reach (inside Home Assistant the app host name of Navidrome) and a Navidrome user.",
+      "description": "Search Navidrome and add tracks to the music library. Tracks are streamed or read from a mounted music folder. Select password or API-key authentication.",
       "enable": "Enable Navidrome",
       "url": "Server URL",
       "username": "User name",
@@ -421,7 +421,14 @@
       "musicFolder": "Music folder (optional)",
       "musicFolderHint": "Where this manager sees the Navidrome music folder, read only (in Home Assistant the media folder, for example /media/music). If it is set and a track is found there, it is read from the folder: no network, no login in a URL, and Navidrome may be off. Otherwise the track is streamed from Navidrome. In Navidrome, switch on \"Report Real Path\" for the player \"ts6-manager\"; without it Navidrome reports made-up paths and the folder is not used. The connection test only shows whether the folder can be read. The folder has to be exactly the path in front of the file name that Navidrome reports as the real path: if Navidrome reports /media/music/Band/Album/Title.wav, enter /media/music. A wrong folder is not an error: the manager then streams the track over HTTP. Leave empty to always stream.",
       "folderReadableYes": "Music folder readable: yes",
-      "folderReadableNo": "Music folder readable: no"
+      "folderReadableNo": "Music folder readable: no",
+      "authMode": "Authentication",
+      "authPassword": "User name and password (legacy)",
+      "authApiKey": "API key (recommended)",
+      "authSwitchHint": "Saving a different authentication mode removes the credentials of the previous mode.",
+      "apiKey": "Navidrome API key",
+      "apiKeyPlaceholderSet": "(unchanged)",
+      "apiKeyHint": "Requires HTTPS. The key is stored encrypted and is not included in FFmpeg arguments. Enter a new key when changing the server URL."
     }
   },
   "channels": {

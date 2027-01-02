@@ -25,6 +25,40 @@ describe('local folder first, HTTP second', () => {
       log: (m) => logs.push(m),
     });
 
+  it('API-key mode prepares a lazy relay without opening a listener', async () => {
+    const r = await make({
+      authMode: 'apiKey',
+      url: 'https://nd.example',
+      apiKey: 'dummy-key',
+      musicFolder: null,
+    }, null)('T1');
+
+    expect(r!.remote).toBe(true);
+    expect(r!.input).toBe('navidrome:T1');
+    expect(r!.openRelay).toBeTypeOf('function');
+
+    const relay = await r!.openRelay!();
+
+    try {
+      expect(new URL(relay.url).hostname).toBe('127.0.0.1');
+      expect(relay.url).not.toContain('dummy-key');
+    } finally {
+      relay.dispose();
+    }
+  });
+
+  it('API-key mode still prefers a readable local music file', async () => {
+    const r = await make({
+      authMode: 'apiKey',
+      url: 'https://nd.example',
+      apiKey: 'dummy-key',
+      musicFolder: music,
+    }, 'Band/01.flac')('T1');
+
+    expect(r!.remote).toBe(false);
+    expect(r!.openRelay).toBeUndefined();
+  });
+
   it('mode off (no folder): streams over HTTP as before', async () => {
     const r = await make({ ...base, musicFolder: null }, 'Band/01.flac')('T1');
     expect(r!.remote).toBe(true);

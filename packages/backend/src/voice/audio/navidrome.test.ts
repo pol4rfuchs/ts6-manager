@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { createHash } from 'crypto';
-import { buildAuthParams, normalizeBaseUrl } from './navidrome.js';
+import { buildAuthParams, normalizeBaseUrl, ping, buildStreamUrl, type NavidromeApiKeyConfig } from './navidrome.js';
 
 describe('navidrome client helpers', () => {
   it('builds Subsonic token auth (md5(password + salt)), never sends the password', () => {
@@ -136,5 +136,178 @@ describe('navidrome error text', () => {
   });
   it('keeps the message text itself unchanged', () => {
     expect(navidromeErrorText('Navidrome is not reachable. Check the URL and port.')).toContain('Check the URL and port.');
+  });
+});
+
+describe('Navidrome API-key authentication', () => {
+  const key = 'nds_' + 'a'.repeat(22);
+
+  const cfg: NavidromeApiKeyConfig = {
+    authMode: 'apiKey',
+    url: 'https://music.example.test/nd',
+    apiKey: key,
+  };
+
+  function okResponse() {
+    return new Response(JSON.stringify({
+      'subsonic-response': {
+        status: 'ok',
+        version: '1.16.1',
+      },
+    }));
+  }
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('sends the API key only in the POST body', async () => {
+    const fetchMock = vi.fn(async () => okResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await ping(cfg);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const [url, init] = fetchMock.mock.calls[0] as unknown as
+      [string, RequestInit];
+
+    expect(url).toBe(
+      'https://music.example.test/nd/rest/ping'
+    );
+    expect(url).not.toContain(key);
+    expect(init.method).toBe('POST');
+    expect(init.redirect).toBe('error');
+
+    const body = init.body as URLSearchParams;
+
+    expect(body.get('apiKey')).toBe(key);
+    expect(body.get('v')).toBe('1.16.1');
+    expect(body.get('c')).toBe('ts6-manager');
+    expect(body.get('f')).toBe('json');
+
+    for (const name of ['u', 'p', 't', 's']) {
+      expect(body.has(name)).toBe(false);
+    }
+  });
+
+  it('preserves search parameters in API-key mode', async () => {
+    const fetchMock = vi.fn(async () => okResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    await searchTracks(cfg, 'test track', 10);
+
+    const [url, init] = fetchMock.mock.calls[0] as unknown as
+      [string, RequestInit];
+
+    expect(url).toBe(
+      'https://music.example.test/nd/rest/search3'
+    );
+
+    const body = init.body as URLSearchParams;
+
+    expect(body.get('query')).toBe('test track');
+    expect(body.get('songCount')).toBe('10');
+    expect(body.get('apiKey')).toBe(key);
+  });
+
+  it('rejects plain HTTP before making a request', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(ping({
+      ...cfg,
+      url: 'http://music.example.test',
+    })).rejects.toThrow('requires HTTPS');
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['', ' ', 'key with spaces', 'a'.repeat(4097)])(
+    'rejects malformed keys before network access',
+    async (apiKey) => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal('fetch', fetchMock);
+
+      await expect(ping({
+        ...cfg,
+        apiKey,
+      })).rejects.toThrow('Invalid Navidrome API key');
+
+      expect(fetchMock).not.toHaveBeenCalled();
+    }
+  );
+
+  it('rejects credentials embedded in the base URL', () => {
+    expect(() => normalizeBaseUrl(
+      'https://alice:secret@music.example.test'
+    )).toThrow('must not contain credentials');
+  });
+
+  it('does not retry or fall back after API-key rejection', async () => {
+    const fetchMock = vi.fn(async () => new Response(
+      JSON.stringify({
+        'subsonic-response': {
+          status: 'failed',
+          error: {
+            code: 44,
+            message: 'Rejected credential: ' + key,
+          },
+        },
+      })
+    ));
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(ping(cfg))
+      .rejects.toThrow('Navidrome API key rejected');
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not expose raw upstream network errors', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      throw new Error('Sensitive upstream data: ' + key);
+    }));
+
+    try {
+      await ping(cfg);
+      expect.fail('Expected request failure');
+    } catch (error) {
+      expect(String(error)).not.toContain(key);
+      expect((error as Error).cause).toBeUndefined();
+    }
+  });
+
+  it('rejects redirects without issuing another request', async () => {
+    const fetchMock = vi.fn(async () => new Response(null, {
+      status: 302,
+      headers: {
+        Location: 'https://foreign.example.test/',
+      },
+    }));
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(ping(cfg)).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('never builds an FFmpeg URL containing the API key', () => {
+    expect(() => buildStreamUrl(cfg, 'track-1'))
+      .toThrow('requires the secure relay');
+  });
+
+  it('preserves legacy password-mode streaming', () => {
+    const url = new URL(buildStreamUrl({
+      url: 'http://navidrome:4533',
+      username: 'alice',
+      password: 'legacy-password',
+    }, 'track-1'));
+
+    expect(url.searchParams.get('u')).toBe('alice');
+    expect(url.searchParams.get('t')).toBeTruthy();
+    expect(url.searchParams.get('s')).toBeTruthy();
+    expect(url.searchParams.get('id')).toBe('track-1');
+    expect(url.searchParams.has('apiKey')).toBe(false);
+    expect(url.toString()).not.toContain('legacy-password');
   });
 });

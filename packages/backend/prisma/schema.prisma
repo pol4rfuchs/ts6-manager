@@ -330,6 +330,8 @@ model NavidromeSettings {
   url         String?
   username    String?
   password    String?
+  authMode    String   @default("password")
+  apiKey      String?
   /// Optional: where this manager sees the Navidrome music folder (read only). Empty = stream over HTTP.
   musicFolder String?
   updatedAt   DateTime @updatedAt

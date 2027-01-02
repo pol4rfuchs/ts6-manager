@@ -1664,20 +1664,41 @@ function NavidromeTab() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const { data: settings, isLoading } = useQuery({ queryKey: ['navidrome-settings'], queryFn: navidromeApi.settings });
-  const [form, setForm] = useState({ enabled: false, url: '', username: '', password: '', musicFolder: '' });
+  const [form, setForm] = useState({
+    enabled: false,
+    url: '',
+    authMode: 'password' as 'password' | 'apiKey',
+    username: '',
+    password: '',
+    apiKey: '',
+    musicFolder: '',
+  });
 
   const [seededSettings, setSeededSettings] = useState<typeof settings>(undefined);
   if (settings && settings !== seededSettings) {
     setSeededSettings(settings);
-    setForm({ enabled: settings.enabled, url: settings.url || '', username: settings.username || '', password: '', musicFolder: settings.musicFolder || '' });
+    setForm({
+      enabled: settings.enabled,
+      url: settings.url || '',
+      authMode: settings.authMode || 'password',
+      username: settings.username || '',
+      password: '',
+      apiKey: '',
+      musicFolder: settings.musicFolder || '',
+    });
   }
 
   const save = useMutation({
     mutationFn: () => navidromeApi.updateSettings({
       enabled: form.enabled,
       url: form.url,
-      username: form.username,
-      password: form.password || undefined,
+      authMode: form.authMode,
+      ...(form.authMode === 'apiKey'
+        ? { apiKey: form.apiKey || undefined }
+        : {
+          username: form.username,
+          password: form.password || undefined,
+        }),
       musicFolder: form.musicFolder,
     }),
     onSuccess: () => {
@@ -1715,10 +1736,42 @@ function NavidromeTab() {
 
         <div className="space-y-1.5">
           <Label className="text-xs">{t('settings.navidrome.url')}</Label>
-          <Input className="h-8 text-xs" placeholder="http://navidrome:4533" value={form.url}
+          <Input className="h-8 text-xs" placeholder={form.authMode === 'apiKey'
+              ? 'https://music.example.org'
+              : 'http://navidrome:4533'} value={form.url}
             onChange={(e) => setForm((f) => ({ ...f, url: e.target.value }))} />
         </div>
 
+        <div className="space-y-1.5">
+          <Label className="text-xs">{t('settings.navidrome.authMode')}</Label>
+          <Select
+            value={form.authMode}
+            onValueChange={(v: string) => {
+              if (v !== 'password' && v !== 'apiKey') return;
+
+              setForm((f) => ({
+                ...f,
+                authMode: v,
+                password: '',
+                apiKey: '',
+              }));
+            }}
+          >
+            <SelectTrigger className="h-8 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="password">{t('settings.navidrome.authPassword')}</SelectItem>
+              <SelectItem value="apiKey">{t('settings.navidrome.authApiKey')}</SelectItem>
+            </SelectContent>
+          </Select>
+
+          <p className="text-[11px] text-muted-foreground">
+            {t('settings.navidrome.authSwitchHint')}
+          </p>
+        </div>
+
+        {form.authMode === 'password' ? <>
         <div className="space-y-1.5">
           <Label className="text-xs">{t('settings.navidrome.username')}</Label>
           <Input className="h-8 text-xs" autoComplete="off" value={form.username}
@@ -1732,6 +1785,29 @@ function NavidromeTab() {
             value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} />
         </div>
 
+        </> : (
+          <div className="space-y-1.5">
+            <Label className="text-xs">{t('settings.navidrome.apiKey')}</Label>
+
+            <Input
+              className="h-8 text-xs font-mono"
+              type="password"
+              autoComplete="new-password"
+              value={form.apiKey}
+              placeholder={settings.hasApiKey && settings.url === form.url
+                ? t('settings.navidrome.apiKeyPlaceholderSet') : ''}
+              onChange={(e) => setForm((f) => ({
+                ...f,
+                apiKey: e.target.value,
+              }))}
+            />
+
+            <p className="text-[11px] text-muted-foreground">
+              {t('settings.navidrome.apiKeyHint')}
+            </p>
+          </div>
+        )}
+
         <div className="space-y-1.5">
           <Label className="text-xs">{t('settings.navidrome.musicFolder')}</Label>
           <Input className="h-8 text-xs font-mono" placeholder="/media/music" autoComplete="off" value={form.musicFolder}
@@ -1743,7 +1819,13 @@ function NavidromeTab() {
           <Button size="sm" onClick={() => save.mutate()} disabled={save.isPending}>
             {save.isPending ? t('settings.navidrome.saving') : t('settings.navidrome.save')}
           </Button>
-          <Button size="sm" variant="outline" onClick={() => test.mutate()} disabled={test.isPending || !settings.hasPassword}>
+          <Button size="sm" variant="outline" onClick={() => test.mutate()} disabled={
+              test.isPending ||
+              save.isPending ||
+              (settings.authMode === 'apiKey'
+                ? !settings.hasApiKey
+                : !settings.hasPassword)
+            }>
             {test.isPending ? t('settings.navidrome.testing') : t('settings.navidrome.test')}
           </Button>
         </div>
