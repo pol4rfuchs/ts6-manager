@@ -185,6 +185,8 @@ async function request(url: string, timeoutMs: number, init: RequestInit = {}): 
   try {
     return await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
   } catch (err) {
+    // Raw upstream errors may contain sensitive credentials.
+    // eslint-disable-next-line preserve-caught-error -- Intentional security sanitization.
     throw new Error(describeNetworkError(err));
   }
 }
