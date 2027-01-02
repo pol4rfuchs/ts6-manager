@@ -177,9 +177,9 @@ export class Ts3Client extends EventEmitter {
         try {
           socket.setSendBufferSize(1024 * 1024);
           socket.setRecvBufferSize(1024 * 1024);
-        } catch (e) {
+        } catch {
           // Never hard-fail if the platform/container disallows it
-          this.emit("debug", `[Ts3Client] Could not set UDP buffer size: ${String(e)}`);
+          this.emit("debug", "[Ts3Client] Could not set UDP buffer size");
         }
 
         // Start resend timer (100ms interval)
@@ -282,8 +282,7 @@ export class Ts3Client extends EventEmitter {
       chunks.push(data.subarray(offset, Math.min(offset + MAX_OUT_CONTENT, data.length)));
     }
 
-    const cmdName = cmd.split(' ')[0];
-    console.log(`[TS3Client] Fragmenting ${cmdName}: ${data.length} bytes → ${chunks.length} fragments`);
+    console.log(`[TS3Client] Fragmenting command: ${data.length} bytes → ${chunks.length} fragments`);
 
     for (let i = 0; i < chunks.length; i++) {
       const isFirst = i === 0;
@@ -414,7 +413,7 @@ export class Ts3Client extends EventEmitter {
     } else {
       ({ key, nonce } = this.getKeyNonce(false, packetId, gen, packetType));
       if (packetId <= 3) {
-        this.emit("debug", `[ENCRYPT] ptype=${packetType} pid=${packetId} gen=${gen} key=${key.toString("hex")} nonce=${nonce.toString("hex")}`);
+        this.emit("debug", `[ENCRYPT] ptype=${packetType} pid=${packetId} gen=${gen}`);
       }
     }
 
@@ -733,14 +732,15 @@ export class Ts3Client extends EventEmitter {
     if (flags & FLAG_COMPRESSED) {
       try {
         data = qlzDecompress(data);
-      } catch (e: any) {
-        this.emit("debug", `Decompression failed: ${e.message}`);
+      } catch {
+        this.emit("debug", "Decompression failed");
         return;
       }
     }
 
     const cmdStr = data.toString("utf-8");
-    this.emit("debug", `[CMD IN] ${cmdStr.substring(0, 200)}`);
+    // Command payloads may contain credentials, tokens, or private messages.
+    this.emit("debug", `[CMD IN] ${data.length} bytes`);
 
     const parsed = parseCommand(cmdStr);
     this.emit("command", parsed);
@@ -843,14 +843,11 @@ export class Ts3Client extends EventEmitter {
     this.emit("debug", "Skipping proof verification");
 
     try {
-      this.emit("debug", `License bytes (${licenseBytes.length}): ${licenseBytes.toString("hex").substring(0, 64)}...`);
+      this.emit("debug", `License received (${licenseBytes.length} bytes)`);
       const blocks = parseLicense(licenseBytes);
       this.emit("debug", `Parsed ${blocks.length} license blocks`);
-      for (let i = 0; i < blocks.length; i++) {
-        this.emit("debug", `  Block ${i}: type=${blocks[i].type} key=${blocks[i].key.toString("hex").substring(0, 16)}... hash=${blocks[i].hash.toString("hex").substring(0, 16)}...`);
-      }
       const serverKey = await deriveLicenseKey(blocks);
-      this.emit("debug", `Derived server key: ${serverKey.toString("hex")}`);
+      this.emit("debug", "Derived server key");
 
       const { publicKey: tempPub, privateKey: tempPriv } = await generateTemporaryKey();
 
@@ -862,23 +859,19 @@ export class Ts3Client extends EventEmitter {
         ek: ekBase64,
         proof: proofBase64,
       });
-      this.emit("debug", `Sending clientek (${clientEkCmd.length} chars): ${clientEkCmd.substring(0, 100)}...`);
+      this.emit("debug", `Sending clientek (${clientEkCmd.length} chars)`);
       this.sendCommand(clientEkCmd);
 
       const sharedData = await getSharedSecret2(serverKey, tempPriv);
-      this.emit("debug", `SharedSecret2 first16: ${sharedData.subarray(0, 16).toString("hex")}`);
+      this.emit("debug", "Shared secret derived");
 
       this.ivStruct = Buffer.from(sharedData);
-      this.emit("debug", `Alpha: ${this.alphaTmp!.toString("hex")}`);
-      this.emit("debug", `Beta (${betaBytes.length}): ${betaBytes.subarray(0, 16).toString("hex")}...`);
       xorInto(this.ivStruct, this.alphaTmp!, 10);
       xorInto(this.ivStruct.subarray(10), betaBytes, betaBytes.length);
 
-      this.emit("debug", `ivStruct first16: ${this.ivStruct.subarray(0, 16).toString("hex")}`);
-
       const sig = sha1(this.ivStruct);
       sig.copy(this.fakeSignature, 0, 0, MAC_LEN);
-      this.emit("debug", `FakeSignature: ${this.fakeSignature.toString("hex")}`);
+      this.emit("debug", "Session cryptography initialized");
 
       this.cryptoInitComplete = true;
       this.alphaTmp = null;
@@ -967,7 +960,7 @@ export class Ts3Client extends EventEmitter {
     }
 
     if (!cid) {
-      this.emit("debug", `Default channel "${target}" not found`);
+      this.emit("debug", "Default channel not found");
       return;
     }
 
@@ -977,7 +970,7 @@ export class Ts3Client extends EventEmitter {
       cpw: this.opts.channelPassword ?? "",
     });
     this.currentChannelId = cid;
-    this.emit("debug", `Moving to channel "${target}" (cid=${cid})`);
+    this.emit("debug", `Moving to channel (cid=${cid})`);
     this.sendCommand(moveCmd);
   }
 
