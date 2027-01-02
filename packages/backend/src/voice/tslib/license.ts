@@ -1,5 +1,6 @@
 import * as crypto from "crypto";
 import { sha512 } from "./crypto.js";
+import { MAX_LICENSE_BYTES } from "./license-limits.js";
 
 // We use libsodium-wrappers-sumo for Ed25519 point operations
 let sodium: any = null;
@@ -26,69 +27,116 @@ interface LicenseBlock {
   type: number;
 }
 
+const BLOCK_HEADER_BYTES = 42;
+const MAX_LICENSE_BLOCKS = 8;
+const LICENSE_TIME_OFFSET = 0x50e22700;
+
+// The modern handshake requires a server license followed by an ephemeral key.
+// Zero or more intermediate blocks may precede the server block.
+function validateChainShape(blocks: LicenseBlock[]): void {
+  if (blocks.length < 2 || blocks.length > MAX_LICENSE_BLOCKS) {
+    throw new Error("Invalid license chain length");
+  }
+  for (let i = 0; i < blocks.length; i++) {
+    const { type, key, hash } = blocks[i];
+    const validType = i === blocks.length - 1 ? type === 32
+      : i === blocks.length - 2 ? type === 2 || type === 8
+      : type === 0;
+    if (!validType || key.length !== 32 || hash.length !== 32) {
+      throw new Error("Invalid license chain block");
+    }
+  }
+}
+
 export function parseLicense(data: Buffer): LicenseBlock[] {
-  if (data.length < 1) throw new Error("License too short");
+  if (data.length < 1 || data.length > MAX_LICENSE_BYTES) throw new Error("Invalid license size");
   if (data[0] !== 1) throw new Error("Unsupported license version");
 
   const blocks: LicenseBlock[] = [];
+  const now = Math.floor(Date.now() / 1000);
+  let parentStart = 0;
+  let parentEnd = Number.MAX_SAFE_INTEGER;
   let pos = 1;
 
   while (pos < data.length) {
-    if (data.length - pos < 42) throw new Error("License block too short");
-    if (data[pos] !== 0) throw new Error(`Wrong key kind ${data[pos]}`);
+    if (blocks.length >= MAX_LICENSE_BLOCKS) throw new Error("Too many license blocks");
+    if (data.length - pos < BLOCK_HEADER_BYTES) throw new Error("License block too short");
+    if (data[pos] !== 0) throw new Error("Invalid license key kind");
 
     const key = data.subarray(pos + 1, pos + 33);
     const blockType = data[pos + 33];
+    const validFrom = data.readUInt32BE(pos + 34) + LICENSE_TIME_OFFSET;
+    const validUntil = data.readUInt32BE(pos + 38) + LICENSE_TIME_OFFSET;
 
-    let extraLen: number;
+    if (validFrom > validUntil || now < validFrom || now > validUntil ||
+        validFrom < parentStart || validUntil > parentEnd) {
+      throw new Error("Invalid license validity period");
+    }
+
+    let blockEnd = pos + BLOCK_HEADER_BYTES;
     switch (blockType) {
-      case 0: // Intermediate
-        extraLen = findNullTerminator(data, pos + 46) + 5;
+      case 0: // Intermediate (4-byte prefix and terminated issuer)
+        blockEnd = endOfIssuer(data, blockEnd + 4);
         break;
-      case 2: // Server
-        extraLen = findNullTerminator(data, pos + 47) + 6;
+      case 2: // TS3 Server (5-byte prefix and terminated issuer)
+        blockEnd = endOfIssuer(data, blockEnd + 5);
         break;
       case 8: { // TS5 Server
-        let p = pos + 44;
-        const propCount = data[pos + 43];
+        if (data.length - blockEnd < 2) throw new Error("Truncated TS5 license header");
+        const propCount = data[blockEnd + 1];
+        blockEnd += 2;
         for (let i = 0; i < propCount; i++) {
-          const propLen = data[p];
-          p += 1 + propLen;
+          if (blockEnd >= data.length) throw new Error("Missing TS5 license property");
+          const propLen = data[blockEnd];
+          const propEnd = blockEnd + 1 + propLen;
+          // Length includes the property ID and data type.
+          if (propLen < 2 || propEnd > data.length) throw new Error("Truncated TS5 license property");
+          const id = data[blockEnd + 1];
+          const type = data[blockEnd + 2];
+          if (((id === 1 || id === 3) && type !== 1) || (id === 2 && type !== 0)) {
+            throw new Error("Invalid TS5 license property type");
+          }
+          if ((type === 0 && (propLen < 3 || data[propEnd - 1] !== 0)) ||
+              ((type === 1 || type === 3) && propLen !== 6) ||
+              ((type === 2 || type === 4) && propLen !== 10)) {
+            throw new Error("Invalid TS5 license property length");
+          }
+          // Unknown property IDs/types remain opaque for forward compatibility.
+          blockEnd = propEnd;
         }
-        extraLen = p - (pos + 42);
         break;
       }
       case 32: // Ephemeral
-        extraLen = 0;
         break;
       default:
-        throw new Error(`Invalid license block type ${blockType}`);
+        throw new Error("Invalid license block type");
     }
 
-    const blockLen = 42 + extraLen;
-    const hashInput = data.subarray(pos + 1, pos + blockLen);
-    const hash = sha512(Buffer.from(hashInput)).subarray(0, 32);
-
+    const hash = sha512(data.subarray(pos + 1, blockEnd)).subarray(0, 32);
     blocks.push({
       key: Buffer.from(key),
       hash: Buffer.from(hash),
       type: blockType,
     });
-    pos += blockLen;
+    parentStart = validFrom;
+    parentEnd = validUntil;
+    pos = blockEnd;
   }
 
+  validateChainShape(blocks);
   return blocks;
 }
 
-function findNullTerminator(data: Buffer, start: number): number {
-  for (let i = start; i < data.length; i++) {
-    if (data[i] === 0) return i - start;
-  }
-  throw new Error("Non-null-terminated string in license");
+function endOfIssuer(data: Buffer, start: number): number {
+  if (start >= data.length) throw new Error("Truncated license issuer");
+  const terminator = data.indexOf(0, start);
+  if (terminator === -1) throw new Error("Non-null-terminated string in license");
+  return terminator + 1;
 }
 
 // Derive the final public key from the license chain
 export async function deriveLicenseKey(blocks: LicenseBlock[]): Promise<Buffer> {
+  validateChainShape(blocks);
   await getSodium();
   let parentKey: Buffer = Buffer.from(LICENSE_ROOT_KEY);
 
@@ -104,6 +152,9 @@ function deriveBlockKey(
   hash: Buffer,
   parentKey: Buffer
 ): Buffer {
+  if (!sodium.crypto_core_ed25519_is_valid_point(new Uint8Array(blockKey))) {
+    throw new Error("Invalid license block public key");
+  }
   const scalar = Buffer.from(hash);
   scalar[0] &= 0xf8;
   scalar[31] &= 0x3f;
@@ -123,6 +174,9 @@ function deriveBlockKey(
     )
   );
 
+  if (!sodium.crypto_core_ed25519_is_valid_point(new Uint8Array(result))) {
+    throw new Error("Invalid derived license public key");
+  }
   return result;
 }
 

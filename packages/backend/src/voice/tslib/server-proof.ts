@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import { MAX_LICENSE_BYTES } from './license-limits.js';
 
 // libtomcrypt public key encoding used by TeamSpeak's omega field:
 // DER SEQUENCE containing public-key flags, curve size, and two positive coordinates.
@@ -51,7 +52,8 @@ function decodeBase64(value: string | undefined, maxChars?: number): Buffer {
  * not server identity pinning or full license-chain validation.
  */
 export function verifyServerProof(params: Record<string, string>): { licenseBytes: Buffer; betaBytes: Buffer } {
-  const licenseBytes = decodeBase64(params.l);
+  const licenseBytes = decodeBase64(params.l, 4 * Math.ceil(MAX_LICENSE_BYTES / 3));
+  if (licenseBytes.length > MAX_LICENSE_BYTES) throw new Error('Oversized license');
   const betaBytes = decodeBase64(params.beta, 72);
   if (betaBytes.length !== 54) throw new Error('Invalid beta length');
   const omegaBytes = decodeBase64(params.omega, 108);
