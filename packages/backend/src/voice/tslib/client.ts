@@ -52,6 +52,12 @@ const C2S_HEADER_LEN = 5; // PId(2) + CId(2) + PT(1)
 const S2C_HEADER_LEN = 3; // PId(2) + PT(1)
 const MAX_PACKET_SIZE = 500;
 const MAX_OUT_CONTENT = MAX_PACKET_SIZE - MAC_LEN - C2S_HEADER_LEN;
+// Local resource policy: limit synchronous RSA work and unfinished command data.
+const MAX_RSA_LEVEL = 100_000;
+const MAX_INIT_RESTARTS = 2;
+const MAX_COMMAND_BYTES = 1024 * 1024;
+const MAX_COMMAND_FRAGMENTS = 4096;
+const MAX_FRAGMENT_AGE_MS = 15_000;
 
 // Version sign - TS3AudioBot default (Linux 3.?.? far-future build)
 const VERSION_SIGN = {
@@ -100,6 +106,8 @@ export class Ts3Client extends EventEmitter {
   // Resend tracking
   private resendMap = new Map<number, ResendPacket>(); // packetId -> ResendPacket
   private initResend: ResendPacket | null = null;
+  private expectedInitStep: 1 | 3 | null = null;
+  private initRestarts = 0;
   private resendTimer: ReturnType<typeof setInterval> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private lastMessageTime = Date.now();
@@ -119,6 +127,8 @@ export class Ts3Client extends EventEmitter {
   private fragmentBuffer: Buffer[] = [];
   private fragmenting = false;
   private fragmentFlags = 0;
+  private fragmentBytes = 0;
+  private fragmentStartedAt = 0;
 
   // Channel map (populated during init sequence for auto-move)
   private channelMap = new Map<string, number>(); // channel_name → cid
@@ -141,6 +151,7 @@ export class Ts3Client extends EventEmitter {
   }
 
   async connect(opts: Ts3ClientOptions): Promise<void> {
+    if (this.state !== "disconnected") throw new Error("TeamSpeak connection already active");
     this.opts = opts;
     this.state = "init";
     this.cryptoInitComplete = false;
@@ -151,12 +162,12 @@ export class Ts3Client extends EventEmitter {
     this.keyNonceCache.clear();
     this.resendMap.clear();
     this.initResend = null;
+    this.expectedInitStep = null;
+    this.initRestarts = 0;
     this.packetCounter.fill(0);
     this.generationCounter.fill(0);
     this.inGenerationCounter.fill(0);
-    this.fragmentBuffer = [];
-    this.fragmenting = false;
-    this.fragmentFlags = 0;
+    this.resetFragments();
     this.clientId = 0;
     this.channelMap.clear();
 
@@ -231,6 +242,7 @@ export class Ts3Client extends EventEmitter {
     this.pingTimer = null;
     this.socket?.close();
     this.socket = null;
+    this.clearHandshakeState();
     this.clientId = 0; // the server may reassign this clid to someone else
   }
 
@@ -254,8 +266,30 @@ export class Ts3Client extends EventEmitter {
     this.pingTimer = null;
     this.socket?.close();
     this.socket = null;
+    this.clearHandshakeState();
     this.clientId = 0; // the server may reassign this clid to someone else
     this.emit("disconnected");
+  }
+
+  private resetFragments(): void {
+    this.fragmentBuffer = [];
+    this.fragmenting = false;
+    this.fragmentFlags = 0;
+    this.fragmentBytes = 0;
+    this.fragmentStartedAt = 0;
+  }
+
+  private clearHandshakeState(): void {
+    this.initResend = null;
+    this.expectedInitStep = null;
+    this.alphaTmp = null;
+    this.modernHandshakeAlpha = null;
+    this.cryptoInitComplete = false;
+    this.ivStruct = null;
+    this.fakeSignature.fill(0);
+    this.resendMap.clear();
+    this.keyNonceCache.clear();
+    this.resetFragments();
   }
 
   // Send voice data (already Opus-encoded)
@@ -311,6 +345,7 @@ export class Ts3Client extends EventEmitter {
   }
 
   private sendInitPacket(data: Buffer): void {
+    this.expectedInitStep = data[4] === 0 ? 1 : data[4] === 2 ? 3 : null;
     const raw = this.buildRawPacket(data, PacketType.Init1, 101, 0, FLAG_UNENCRYPTED);
     // Use fixed MAC for init packets
     INIT_MAC.copy(raw, 0, 0, MAC_LEN);
@@ -546,7 +581,7 @@ export class Ts3Client extends EventEmitter {
   // ====== Incoming Packet Handling ======
 
   private handleIncomingPacket(raw: Buffer): void {
-    if (raw.length < MAC_LEN + S2C_HEADER_LEN) return;
+    if (this.state === "disconnected" || raw.length < MAC_LEN + S2C_HEADER_LEN) return;
 
     // Parse S2C header: MAC(8) + PId(2) + PT(1)
     const packetId = raw.readUInt16BE(MAC_LEN);
@@ -554,7 +589,15 @@ export class Ts3Client extends EventEmitter {
     const packetType = (ptByte & 0x0f) as PacketType;
     const flags = ptByte & 0xf0;
 
-    this.lastMessageTime = Date.now();
+    if (packetType > PacketType.Init1) return;
+    if (packetType === PacketType.Init1) {
+      if (this.state !== "init" || this.cryptoInitComplete) return;
+    } else if (this.state === "init") {
+      return;
+    } else if (!this.cryptoInitComplete) {
+      if (this.state !== "handshake" || !this.alphaTmp || (flags & FLAG_UNENCRYPTED) !== 0 ||
+          (packetType !== PacketType.Command && packetType !== PacketType.CommandLow && packetType !== PacketType.Ack)) return;
+    }
 
     // Decrypt. The server bumps its per-type generation each time its 16-bit
     // packet id wraps past 65535. We do NOT track incoming wraps proactively —
@@ -566,7 +609,7 @@ export class Ts3Client extends EventEmitter {
     // This is self-correcting and a no-op for packets that already decrypt.
     const gen = this.inGenerationCounter[packetType] || 0;
     let data = this.decryptPacket(raw, packetType, packetId, gen, flags);
-    if (!data && (flags & FLAG_UNENCRYPTED) === 0 && packetType !== PacketType.Init1) {
+    if (!data && this.cryptoInitComplete && (flags & FLAG_UNENCRYPTED) === 0 && packetType !== PacketType.Init1) {
       const nextGen = gen + 1;
       const retry = this.decryptPacket(raw, packetType, packetId, nextGen, flags);
       if (retry) {
@@ -578,6 +621,8 @@ export class Ts3Client extends EventEmitter {
       this.emit("debug", `Failed to decrypt packet type=${packetType} id=${packetId}`);
       return;
     }
+
+    if (packetType !== PacketType.Init1) this.lastMessageTime = Date.now();
 
     switch (packetType) {
       case PacketType.Init1:
@@ -626,7 +671,7 @@ export class Ts3Client extends EventEmitter {
   // ====== Init Handshake ======
 
   private handleInit(data: Buffer): void {
-    if (data.length < 1) return;
+    if (this.state !== "init" || this.cryptoInitComplete || data.length < 1) return;
     const step = data[0];
 
     this.emit("debug", `Init step ${step} received (${data.length} bytes)`);
@@ -634,10 +679,11 @@ export class Ts3Client extends EventEmitter {
     switch (step) {
       case 1: {
         // Server response to Init0
-        if (data.length < 21) {
-          this.emit("debug", "Init1 too short");
-          return;
-        }
+        if (this.expectedInitStep !== 1 || data.length !== 21 || !this.initResend) return;
+        // The server echoes the Init0 random bytes, in either observed byte order.
+        const cookie = this.initResend.raw.subarray(MAC_LEN + C2S_HEADER_LEN + 9, MAC_LEN + C2S_HEADER_LEN + 13);
+        const echoed = data.subarray(17, 21);
+        if (!echoed.equals(cookie) && !echoed.equals(Buffer.from(cookie).reverse())) return;
         // Build Init2: version(4) + step(1) + serverData(16) + reversedRandom(4)
         const init2 = Buffer.alloc(4 + 1 + 16 + 4);
         init2.writeUInt32BE(INIT_VERSION, 0);
@@ -650,26 +696,27 @@ export class Ts3Client extends EventEmitter {
 
       case 3: {
         // Server RSA puzzle
-        if (data.length < 1 + 64 + 64 + 4 + 100) {
-          this.emit("debug", "Init3 too short");
-          return;
-        }
-
-        this.state = "handshake";
-        this.initResend = null;
+        if (this.expectedInitStep !== 3 || data.length !== 233) return;
 
         const x = data.subarray(1, 65);
         const n = data.subarray(65, 129);
-        const level = data.readInt32BE(129);
+        const level = data.readUInt32BE(129);
         const serverData = data.subarray(133, 233);
 
-        this.emit("debug", `RSA puzzle level=${level}`);
-
-        // Solve RSA puzzle: y = x^(2^level) mod n
+        // Validate before allocating or performing attacker-controlled work.
+        if (level > MAX_RSA_LEVEL) return;
         const xBig = BigInt("0x" + x.toString("hex"));
         const nBig = BigInt("0x" + n.toString("hex"));
-        const exp = 1n << BigInt(level); // 2^level
-        const yBig = modPow(xBig, exp, nBig);
+        if (nBig <= 1n) return;
+
+        this.state = "handshake";
+        this.expectedInitStep = null;
+        this.initResend = null;
+        this.emit("debug", `RSA puzzle level=${level}`);
+
+        // y = x^(2^level) mod n, using exactly level bounded modular squarings.
+        let yBig = xBig % nBig;
+        for (let i = 0; i < level; i++) yBig = (yBig * yBig) % nBig;
 
         let yHex = yBig.toString(16);
         while (yHex.length < 128) yHex = "0" + yHex;
@@ -696,7 +743,7 @@ export class Ts3Client extends EventEmitter {
         init4[4] = 0x04; // step 4
         x.copy(init4, 5);
         n.copy(init4, 69);
-        init4.writeInt32BE(level, 133);
+        init4.writeUInt32BE(level, 133);
         serverData.copy(init4, 137);
         y.copy(init4, 237);
         textBytes.copy(init4, 301);
@@ -707,6 +754,9 @@ export class Ts3Client extends EventEmitter {
 
       case 0x7f: {
         // Server wants us to restart
+        // A restart is a protocol response to Init2, not a way to restart a live session.
+        if (this.expectedInitStep !== 3 || this.initRestarts >= MAX_INIT_RESTARTS) return;
+        this.initRestarts++;
         this.emit("debug", "Server requested restart, sending Init0 again");
         this.initResend = null;
         const init0 = this.buildInit0();
@@ -717,29 +767,38 @@ export class Ts3Client extends EventEmitter {
   }
 
   private handleCommandData(data: Buffer, flags: number): void {
-    // Handle fragmented packets
-    if (flags & FLAG_FRAGMENTED) {
-      if (!this.fragmenting) {
-        // Start of fragment
-        this.fragmenting = true;
-        this.fragmentFlags = flags;
-        this.fragmentBuffer = [Buffer.from(data)];
-      } else {
-        // End of fragment
-        this.fragmentBuffer.push(Buffer.from(data));
+    if (this.fragmenting && Date.now() - this.fragmentStartedAt > MAX_FRAGMENT_AGE_MS) {
+      this.forceClose();
+      this.emit("error", new Error("TeamSpeak command fragment timeout"));
+      return;
+    }
+
+    // Limit both bytes and fragment count, including zero-length fragments.
+    if (data.length + this.fragmentBytes > MAX_COMMAND_BYTES ||
+        (this.fragmenting && this.fragmentBuffer.length >= MAX_COMMAND_FRAGMENTS)) {
+      this.forceClose();
+      this.emit("error", new Error("TeamSpeak command fragment limit exceeded"));
+      return;
+    }
+
+    if (this.fragmenting) {
+      this.fragmentBuffer.push(Buffer.from(data));
+      this.fragmentBytes += data.length;
+      if (flags & FLAG_FRAGMENTED) {
         const merged = Buffer.concat(this.fragmentBuffer);
         const savedFlags = this.fragmentFlags;
-        this.fragmenting = false;
-        this.fragmentFlags = 0;
-        this.fragmentBuffer = [];
+        this.resetFragments();
         this.processCommand(merged, savedFlags);
       }
       return;
     }
 
-    if (this.fragmenting) {
-      // Middle fragment
-      this.fragmentBuffer.push(Buffer.from(data));
+    if (flags & FLAG_FRAGMENTED) {
+      this.fragmenting = true;
+      this.fragmentFlags = flags;
+      this.fragmentBuffer = [Buffer.from(data)];
+      this.fragmentBytes = data.length;
+      this.fragmentStartedAt = Date.now();
       return;
     }
 
@@ -747,6 +806,7 @@ export class Ts3Client extends EventEmitter {
   }
 
   private processCommand(data: Buffer, flags: number = 0): void {
+    if (this.state === "disconnected" || this.state === "init") return;
     // Decompress if needed
     if (flags & FLAG_COMPRESSED) {
       try {
@@ -762,6 +822,15 @@ export class Ts3Client extends EventEmitter {
     this.emit("debug", `[CMD IN] ${data.length} bytes`);
 
     const parsed = parseCommand(cmdStr);
+    if (!this.cryptoInitComplete) {
+      // Only key setup and protocol errors are meaningful before session crypto.
+      if (this.state !== "handshake" || !this.alphaTmp ||
+          !["initivexpand", "initivexpand2", "error"].includes(parsed.name)) return;
+      if (this.modernHandshakeAlpha && parsed.name !== "error") return;
+    } else if (parsed.name === "initivexpand" || parsed.name === "initivexpand2") {
+      return;
+    }
+    if (parsed.name === "initserver" && !this.canAcceptInitServer(parsed.params)) return;
     this.emit("command", parsed);
 
     switch (parsed.name) {
@@ -808,36 +877,38 @@ export class Ts3Client extends EventEmitter {
   // ====== Crypto Init (Old Protocol - initivexpand) ======
 
   private handleInitIvExpand(params: Record<string, string>): void {
-    this.initResend = null;
+    const pendingAlpha = this.alphaTmp;
+    if (this.state !== "handshake" || this.cryptoInitComplete || !pendingAlpha || this.modernHandshakeAlpha) return;
+
     this.emit("debug", "Processing initivexpand (old protocol)");
 
-    const { alpha, beta, omega } = params;
-    if (!alpha || !beta || !omega) {
-      this.emit("error", new Error("Missing initivexpand parameters"));
-      return;
+    try {
+      const { alpha, beta, omega } = params;
+      // The legacy protocol echoes the client's alpha and supplies a 10-byte beta.
+      if (alpha !== pendingAlpha.toString("base64") || !beta || beta.length !== 16 ||
+          !omega || omega.length > 256) throw new Error("Invalid legacy parameters");
+      const betaBytes = Buffer.from(beta, "base64");
+      const omegaBytes = Buffer.from(omega, "base64");
+      if (betaBytes.length !== 10 || betaBytes.toString("base64") !== beta ||
+          omegaBytes.length === 0 || omegaBytes.toString("base64") !== omega) throw new Error("Invalid legacy encoding");
+
+      const sharedKey = getSharedSecret(this.opts.identity.privateKey, omegaBytes);
+      if (sharedKey.length !== 20) throw new Error("Invalid legacy shared secret");
+
+      this.ivStruct = Buffer.from(sharedKey);
+      xorInto(this.ivStruct, pendingAlpha, 10);
+      xorInto(this.ivStruct.subarray(10), betaBytes, 10);
+      sha1(this.ivStruct).copy(this.fakeSignature, 0, 0, MAC_LEN);
+
+      this.initResend = null;
+      this.resetFragments();
+      this.cryptoInitComplete = true;
+      this.alphaTmp = null;
+      this.sendClientInit();
+    } catch {
+      this.forceClose();
+      this.emit("error", new Error("TeamSpeak legacy handshake validation failed"));
     }
-
-    const _alphaBytes = Buffer.from(alpha, "base64");
-    const betaBytes = Buffer.from(beta, "base64");
-    const omegaBytes = Buffer.from(omega, "base64");
-
-    const sharedKey = getSharedSecret(this.opts.identity.privateKey, omegaBytes);
-
-    this.ivStruct = Buffer.alloc(10 + betaBytes.length);
-    xorInto(this.ivStruct, sharedKey, 10);
-    xorInto(this.ivStruct, Buffer.from(this.alphaTmp!), 10);
-    const betaPart = this.ivStruct.subarray(10);
-    for (let i = 0; i < betaBytes.length; i++) {
-      betaPart[i] = sharedKey[10 + i] ^ betaBytes[i];
-    }
-
-    const sig = sha1(this.ivStruct);
-    sig.copy(this.fakeSignature, 0, 0, MAC_LEN);
-
-    this.cryptoInitComplete = true;
-    this.alphaTmp = null;
-
-    this.sendClientInit();
   }
 
   // ====== Crypto Init (New Protocol - initivexpand2) ======
@@ -892,6 +963,7 @@ export class Ts3Client extends EventEmitter {
       sig.copy(this.fakeSignature, 0, 0, MAC_LEN);
       this.emit("debug", "Session cryptography initialized");
 
+      this.resetFragments();
       this.cryptoInitComplete = true;
       this.alphaTmp = null;
       initialized = true;
@@ -941,8 +1013,15 @@ export class Ts3Client extends EventEmitter {
     this.sendCommand(cmd);
   }
 
+  private canAcceptInitServer(params: Record<string, string>): boolean {
+    const id = Number(params.aclid);
+    return this.state === "handshake" && this.cryptoInitComplete && this.ivStruct !== null &&
+      /^[0-9]{1,5}$/.test(params.aclid ?? "") && id > 0 && id <= 65535;
+  }
+
   private handleInitServer(params: Record<string, string>): void {
-    this.clientId = parseInt(params.aclid) || 0;
+    if (!this.canAcceptInitServer(params)) return;
+    this.clientId = Number(params.aclid);
     this.emit("debug", `Connected! ClientId=${this.clientId}`);
 
     this.state = "connected";
@@ -1008,6 +1087,12 @@ export class Ts3Client extends EventEmitter {
   private resendLoop(): void {
     const now = Date.now();
 
+    if (this.fragmenting && now - this.fragmentStartedAt > MAX_FRAGMENT_AGE_MS) {
+      this.forceClose();
+      this.emit("error", new Error("TeamSpeak command fragment timeout"));
+      return;
+    }
+
     // Check init resend
     if (this.initResend) {
       if (now - this.initResend.firstSend > 30000) {
@@ -1040,19 +1125,4 @@ export class Ts3Client extends EventEmitter {
       this.cleanup();
     }
   }
-}
-
-// Modular exponentiation for RSA puzzle
-function modPow(base: bigint, exp: bigint, mod: bigint): bigint {
-  if (mod === 1n) return 0n;
-  let result = 1n;
-  base = base % mod;
-  while (exp > 0n) {
-    if (exp & 1n) {
-      result = (result * base) % mod;
-    }
-    exp >>= 1n;
-    base = (base * base) % mod;
-  }
-  return result;
 }
