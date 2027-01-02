@@ -47,6 +47,9 @@ describe('TeamSpeak client debug confidentiality', () => {
     const { client, debug } = observedClient();
     const onCommand = vi.fn();
     const onMessage = vi.fn();
+    client['state'] = 'connected';
+    client['cryptoInitComplete'] = true;
+    client['ivStruct'] = Buffer.alloc(20, 0x7b);
     client.on('command', onCommand);
     client.on('textMessage', onMessage);
     const data = Buffer.from(buildCommand('notifytextmessage', {
